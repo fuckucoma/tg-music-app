@@ -44,10 +44,11 @@ function loadSource(audio: HTMLAudioElement, url?: string) {
   audio.load();
 }
 
-export function preloadAudio(url: string) {
+export function preloadAudio(url: string, position = 0) {
   const audio = new Audio();
   audio.preload = 'auto';
   loadSource(audio, url);
+  if (position > 0) audio.currentTime = position;
   return audio;
 }
 
@@ -156,6 +157,9 @@ export class AudioEngine {
     this.setMediaTrack(track);
     if (prepared) {
       if (prepared !== this.audio) this.replaceAudio(prepared);
+      if (!playing) this.audio.preload = 'metadata';
+      // The outgoing device may have acknowledged a different position, including zero.
+      this.pendingPosition = this.audio.currentTime === position ? null : position;
       // The preload may have raised durationchange before the player attached.
       this.callbacks.onDuration(this.duration);
       if (this.pendingPosition !== null && this.duration) this.seekTo(this.pendingPosition);

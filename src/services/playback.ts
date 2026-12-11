@@ -20,6 +20,7 @@ export interface PlaybackReport {
   trackId: number;
   version: number;
   position: number;
+  sampledAtServerTime: number;
 }
 
 export interface PlaybackSnapshot {

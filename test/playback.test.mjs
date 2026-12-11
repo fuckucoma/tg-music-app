@@ -348,14 +348,93 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
   };
 }
 
+test('current-track lookup does not wait behind the queue or a superseded selection', async (t) => {
+  const { audible, makePlayer } = browser(t);
+  const api = server(t, audible);
+  const request = globalThis.fetch;
+  const rows = new Map([9, 10, 11, 12].map(id => [id, { ...track, id, streamUrl: fixtureUrl + '/audio/' + id }]));
+  let releaseQueue;
+  let slowTrackSignal;
+  setGlobal(t, 'fetch', (input, init) => {
+    const url = new URL(input);
+    if (url.pathname !== '/tracks/by-ids') return request(input, init);
+    const ids = url.searchParams.get('ids').split(',').map(Number);
+    const result = () => Response.json(ids.map(id => rows.get(id)));
+    if (ids.length > 1) return new Promise(resolve => {
+      releaseQueue = () => resolve(result());
+      init.signal.addEventListener('abort', releaseQueue, { once: true });
+    });
+    if (ids[0] === 11) return new Promise(resolve => {
+      slowTrackSignal = init.signal;
+      init.signal.addEventListener('abort', () => resolve(result()), { once: true });
+    });
+    return Promise.resolve(result());
+  });
+
+  const desktop = makePlayer('desktop', [track]);
+  const phone = makePlayer('phone', [track, ...rows.values()]);
+  await eventually(() => phone.getView().devices.length === 2, 'registered both players');
+  desktop.play(track);
+  await eventually(() => audible.size === 1 && phone.getView().status === 'playing', 'playing on desktop');
+  api.session.queue = [track.id, 9, 10];
+  api.session.version++;
+  api.emit();
+  await eventually(() => releaseQueue, 'old queue lookup started');
+  const first = rows.get(11);
+  const second = rows.get(12);
+  phone.play(first, [first, second]);
+  await eventually(() => slowTrackSignal, 'first selection started before the old queue completed');
+  phone.play(second, [first, second]);
+  await eventually(() => desktop.getView().currentTrack?.id === second.id && audible.size === 1,
+    'new selection plays even when the previous track lookup is stalled');
+  assert.equal(slowTrackSignal.aborted, true);
+  assert.equal([...audible][0].src, second.streamUrl);
+  releaseQueue();
+  await setImmediate();
+  assert.equal([...audible][0].src, second.streamUrl);
+  assert.equal(phone.getView().mode, 'remote');
+});
+
+test('natural Next starts loading and playing a known but uncached track without waiting for the server', async (t) => {
+  const { audible, loadCalls, makePlayer } = browser(t);
+  let releaseEnd;
+  const api = server(t, audible, (_path, signal, body) => {
+    if (body.command?.type === 'ended') return new Promise(resolve => {
+      releaseEnd = resolve;
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+  });
+  const next = { ...track, id: 21, streamUrl: fixtureUrl + '/audio/21' };
+  const player = makePlayer('desktop', [track, next]);
+  player.play(track, [track, next]);
+  await eventually(() => player.getView().status === 'playing', 'active output started');
+  await setImmediate();
+  assert.equal(loadCalls.includes(next.streamUrl), false, 'next audio has not been preloaded');
+  const [audio] = audible;
+  audio.time = 120;
+  audio.paused = audio.ended = true;
+  audible.delete(audio);
+  audio.dispatchEvent(new Event('ended'));
+  assert.equal(audio.src, next.streamUrl, 'media fetch starts in the ended callback');
+  await eventually(() => releaseEnd && audible.has(audio), 'next output before the command is processed');
+  assert.equal(api.session.trackId, track.id);
+  audio.time = 2;
+  releaseEnd();
+  await eventually(() => api.session.trackId === next.id, 'server confirmed next track');
+  assert.equal(audio.currentTime, 2, 'confirmation does not rewind the new media');
+  assert.equal(loadCalls.filter(url => url === next.streamUrl).length, 1);
+});
+
 test('a heartbeat received five seconds after it was sampled does not rewind audible playback', async (t) => {
   const { host, audible, seekCalls, loadCalls, pauseCalls, playCalls, makePlayer } = browser(t);
   let now = 0;
   setGlobal(t, 'performance', { now: () => now });
   let held;
   let delayHeartbeat = false;
-  const api = server(t, audible, undefined, (path) => {
+  let sentReport;
+  const api = server(t, audible, undefined, (path, body) => {
     if (path === '/playback/heartbeat' && delayHeartbeat) {
+      sentReport = body.report;
       return new Promise((resolve) => { held = resolve; });
     }
   });
@@ -377,6 +456,10 @@ test('a heartbeat received five seconds after it was sampled does not rewind aud
   delayHeartbeat = true;
   host.dispatchEvent(new Event('online'));
   await eventually(() => held, 'heartbeat sampled');
+  assert.equal(sentReport.position, 60);
+  assert.ok(Number.isSafeInteger(sentReport.sampledAtServerTime));
+  assert.ok(Math.abs(sentReport.sampledAtServerTime - api.status().serverTime) < 500,
+    'position carries its capture instant on the server clock, not the response time');
   now += 5_000;
   audio.time = 65;
   audio.dispatchEvent(new Event('timeupdate'));
@@ -497,6 +580,41 @@ test('leased Play and Pause act synchronously, roll back failed requests, and ho
   await setImmediate();
   assert.equal(api.session.playing, false);
   assert.equal(audible.size, 0);
+});
+
+test('a late pause acknowledgement does not interrupt a newer local resume', async (t) => {
+  const { audible, pauseCalls, playCalls, makePlayer } = browser(t);
+  let acceptPause;
+  let finishPause;
+  const api = server(t, audible, (_path, signal, body) => {
+    if (body.command?.type === 'pause') return new Promise(resolve => {
+      acceptPause = resolve;
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+  }, (_path, body, signal) => {
+    if (body.command?.type === 'pause') return new Promise(resolve => {
+      finishPause = resolve;
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+  });
+  const player = makePlayer('desktop');
+  await eventually(() => player.getView().devices.length, 'device registered');
+  player.play(track);
+  await eventually(() => player.getView().status === 'playing', 'playing');
+  player.play(track);
+  await eventually(() => acceptPause, 'pause in flight');
+  player.play(track);
+  assert.equal(audible.size, 1, 'resume takes effect at the tap');
+  acceptPause();
+  await eventually(() => finishPause && !api.session.playing, 'pause published over SSE');
+  await setImmediate();
+  assert.equal(audible.size, 1, 'the earlier pause does not mute the device');
+  finishPause();
+  await eventually(() => api.session.playing, 'latest command acknowledged');
+  await setImmediate();
+  assert.equal(player.getView().status, 'playing');
+  assert.equal(pauseCalls.length, 1);
+  assert.equal(playCalls.length, 2);
 });
 
 test('Media Session resumes an interrupted output and synchronizes its seek and pause', async (t) => {
@@ -643,7 +761,7 @@ test('local Next starts at zero before a slow command and restores the previous 
 });
 
 test('the receiving output opens its confirmation while the outgoing acknowledgement is in flight', async (t) => {
-  const { audible, makePlayer } = browser(t);
+  const { audible, loadCalls, playCalls, makePlayer } = browser(t);
   let acknowledge;
   const api = server(t, audible, (path) => {
     if (path === '/playback/ack') return new Promise(resolve => { acknowledge = resolve; });
@@ -655,15 +773,19 @@ test('the receiving output opens its confirmation while the outgoing acknowledge
   await eventually(() => desktop.getView().status === 'playing', 'desktop playing');
   const [audio] = audible;
   audio.time = 23;
+  api.session.position = 18;
   api.setProjectedExtra(1.2);
   phone.takeOver();
   await eventually(() => acknowledge && api.waitingHandoffs === 1, 'receiver heartbeat is waiting before acknowledgement');
   assert.equal(audible.size, 0);
   assert.equal(api.session.activeDeviceId, 'desktop');
+  assert.equal(loadCalls.filter(url => url === track.streamUrl).length, 2, 'receiver buffers during acknowledgement');
+  assert.equal(playCalls.length, 1, 'only the outgoing device has attempted playback');
   acknowledge();
   await eventually(() => phone.getView().mode === 'active' && audible.size === 1, 'receiver gets the lease');
   const [receivingAudio] = audible;
   assert.equal(receivingAudio.currentTime, 23);
+  assert.equal(loadCalls.filter(url => url === track.streamUrl).length, 2, 'grant reuses the buffered audio');
   assert.equal(audible.has(audio), false);
 });
 

@@ -129,6 +129,8 @@ export class PlaybackSession {
   private reconnectDelay = 1_000;
   private nextCatalogAttempt = 0;
   private catalogRequestPending = false;
+  private currentLookup: { id: number; controller: AbortController } | null = null;
+  private currentRetry: { id: number; after: number } | null = null;
   private readonly unavailableTracks = new Set<number>();
   private lastReportAt = -Infinity;
   private endedSession: PlaybackSnapshot['session'] | null = null;
@@ -137,8 +139,9 @@ export class PlaybackSession {
   private seekInFlight: string | null = null;
   private seekEpoch = 0;
   private transport: TransportIntent | null = null;
+  private sentTransport: { intent: TransportIntent; session: PlaybackSnapshot['session'] } | null = null;
   private pendingPlay: { trackId: number } | null = null;
-  private prepared: { track: Track; audio: HTMLAudioElement } | null = null;
+  private prepared: { track: Track; audio: HTMLAudioElement; handoff: boolean } | null = null;
   private playbackTiming: { trackId: number; name: string; startedAt: number } | null = null;
   private suspended = false;
   private generation = 0;
@@ -287,10 +290,13 @@ export class PlaybackSession {
     this.applyAudio();
   }
 
-  private prepareAudio(track: Track) {
-    if (this.prepared?.track.id === track.id && this.prepared.track.streamUrl === track.streamUrl) return;
+  private prepareAudio(track: Track, handoffPosition?: number) {
+    if (this.prepared?.track.id === track.id && this.prepared.track.streamUrl === track.streamUrl) {
+      if (handoffPosition !== undefined) this.prepared.handoff = true;
+      return;
+    }
     this.clearPreparedAudio();
-    this.prepared = { track, audio: preloadAudio(track.streamUrl) };
+    this.prepared = { track, audio: preloadAudio(track.streamUrl, handoffPosition), handoff: handoffPosition !== undefined };
   }
 
   private clearPreparedAudio() {
@@ -422,10 +428,12 @@ export class PlaybackSession {
     this.send((snapshot) => {
       if (snapshot.session.trackId !== trackId || (local && !this.hasLease())) return null;
       if (playing === this.isPlaying(snapshot)) return null;
+      if (intent) this.sentTransport = { intent, session: snapshot.session };
       if (playing) return { type: 'play' };
       const sameTrack = base && sameTimeline(base, snapshot.session);
       return { type: 'pause', position: sameTrack || (intent && this.transport === intent) ? position : undefined };
     }, (failed) => {
+      if (this.sentTransport?.intent === intent) this.sentTransport = null;
       if (intent && this.transport === intent) {
         this.transport = null;
         this.applyAudio();
@@ -499,6 +507,7 @@ export class PlaybackSession {
     const session = this.snapshot?.session;
     const position = this.stopAudio(session?.trackId);
     this.suspended = true;
+    this.cancelCurrentLookup();
     this.generation++;
     this.leaseDeadline = 0;
     this.cancelSeeks();
@@ -591,7 +600,12 @@ export class PlaybackSession {
       this.engineTrackId !== session.trackId || this.engineStatus !== 'playing' ||
       this.pendingSeek || this.seekInFlight || this.transport || !session.playing ||
       performance.now() - this.lastReportAt < 12_000) return undefined;
-    return { trackId: session.trackId, version: session.version, position: this.engine.currentTime };
+    // Timestamp the media clock sample, not the later HTTP arrival. The
+    // server offset comes from received snapshots, never the device wall clock.
+    return {
+      trackId: session.trackId, version: session.version, position: this.engine.currentTime,
+      sampledAtServerTime: Math.floor(this.serverNow),
+    };
   }
 
   private refreshSoon() {
@@ -733,7 +747,18 @@ export class PlaybackSession {
     const handoff = own && session.pendingDeviceId && live;
     const stillActive = own && !session.pendingDeviceId && live;
     this.connection = 'online';
-    if (this.transport && this.transport.version !== session.version) this.transport = null;
+    if (this.transport && this.transport.version !== session.version) {
+      const sent = this.sentTransport;
+      // A serialized Pause can reach us through SSE while the user's subsequent
+      // Play is already audible and still waiting for that Pause's HTTP result.
+      if (stillActive && sent && sent.intent !== this.transport &&
+        session.version === sent.session.version + 1 && sameTimeline(sent.session, session) &&
+        session.playing === sent.intent.playing) {
+        this.transport.version = session.version;
+      } else {
+        this.transport = null;
+      }
+    }
     const moved = previous !== null && !sameTimeline(previous.session, session);
     const preview = this.trackPreview;
     const confirmedPreview = Boolean(preview && session.version === preview.version + 1 &&
@@ -812,32 +837,60 @@ export class PlaybackSession {
       .finally(() => { this.handoffConfirmationInFlight = false; });
   }
 
+  private cancelCurrentLookup() {
+    const lookup = this.currentLookup;
+    this.currentLookup = null;
+    lookup?.controller.abort();
+  }
+
+  private async fetchTracks(ids: number[], signal: AbortSignal) {
+    try {
+      const tracks = await getTracksByIds(ids, signal);
+      if (signal.aborted || !this.running) return true;
+      for (const track of tracks) this.tracks.set(track.id, track);
+    } catch (error) {
+      if (signal.aborted || !this.running) return true;
+      if (!(error instanceof ApiError && error.status === 404)) return false;
+    }
+    for (const id of ids) if (!this.tracks.has(id)) this.unavailableTracks.add(id);
+    this.applyAudio();
+    this.publish();
+    return true;
+  }
+
   private resolveTracks() {
     const session = this.snapshot?.session;
-    if (!session || this.catalogRequestPending || performance.now() < this.nextCatalogAttempt) return;
+    if (!this.running || !session) return;
+    const current = session.trackId;
     const relevant = new Set(session.queue);
-    if (session.trackId !== null) relevant.add(session.trackId);
+    if (current !== null) relevant.add(current);
     for (const id of this.unavailableTracks) if (!relevant.has(id)) this.unavailableTracks.delete(id);
-    const missing = [...relevant]
-      .filter(id => !this.tracks.has(id) && !this.unavailableTracks.has(id))
-      .slice(0, queueLimit);
+
+    // Keep at most one foreground lookup and one bulk lookup. A remote track
+    // change must not wait for an old selection or hundreds of queue entries.
+    if (this.currentLookup && (current !== this.currentLookup.id || this.tracks.has(current))) this.cancelCurrentLookup();
+    if (this.currentRetry?.id !== current) this.currentRetry = null;
+    if (current !== null && !this.tracks.has(current) && !this.unavailableTracks.has(current)) {
+      if (this.currentLookup || performance.now() < (this.currentRetry?.after ?? 0)) return;
+      const lookup = { id: current, controller: new AbortController() };
+      this.currentLookup = lookup;
+      void this.fetchTracks([current], lookup.controller.signal).then(ok => {
+        if (this.currentLookup !== lookup) return;
+        this.currentLookup = null;
+        this.currentRetry = ok ? null : { id: current, after: performance.now() + 8_000 };
+        this.resolveTracks();
+      });
+      return;
+    }
+
+    if (this.catalogRequestPending || performance.now() < this.nextCatalogAttempt) return;
+    const missing = [...relevant].filter(id => !this.tracks.has(id) && !this.unavailableTracks.has(id)).slice(0, queueLimit);
     if (!missing.length) return;
     this.catalogRequestPending = true;
-    void getTracksByIds(missing, this.abort.signal).then((tracks) => {
-      if (!this.running) return;
-      for (const track of tracks) this.tracks.set(track.id, track);
-      for (const id of missing) if (!this.tracks.has(id)) this.unavailableTracks.add(id);
-      this.applyAudio();
-      this.publish();
-    }).catch((error: unknown) => {
-      if (error instanceof ApiError && error.status === 404) {
-        for (const id of missing) this.unavailableTracks.add(id);
-      } else {
-        this.nextCatalogAttempt = performance.now() + 8_000;
-      }
-    }).finally(() => {
+    void this.fetchTracks(missing, this.abort.signal).then(ok => {
       this.catalogRequestPending = false;
-      if (this.running) this.resolveTracks();
+      if (!ok) this.nextCatalogAttempt = performance.now() + 8_000;
+      this.resolveTracks();
     });
   }
 
@@ -845,6 +898,15 @@ export class PlaybackSession {
     const snapshot = this.snapshot;
     if (!snapshot || !this.hasLease()) {
       this.stopAudio();
+      const session = snapshot?.session;
+      if (this.running && session?.pendingDeviceId === this.deviceId && session.trackId !== null) {
+        const track = this.tracks.get(session.trackId);
+        if (track) this.prepareAudio(track, session.position);
+        else if (this.prepared?.handoff) this.clearPreparedAudio();
+      } else if (this.prepared?.handoff && (session?.activeDeviceId !== this.deviceId ||
+          session.pendingDeviceId || session.trackId !== this.prepared.track.id)) {
+        this.clearPreparedAudio();
+      }
       return;
     }
     if (this.trackPreview) return;
@@ -856,7 +918,8 @@ export class PlaybackSession {
     }
     const ended = this.endedSession !== null && sameTimeline(this.endedSession, snapshot.session);
     const playing = (this.transportPlaying(snapshot) ?? this.isPlaying(snapshot)) && !ended;
-    const prepared = this.engineTrackId !== track.id && playing ? this.takePreparedAudio(track) : undefined;
+    const prepared = this.engineTrackId !== track.id && (playing || this.prepared?.handoff)
+      ? this.takePreparedAudio(track) : undefined;
     const engine = this.engine ?? this.createEngine(prepared);
     if (this.engineTrackId !== track.id) {
       this.engineTrackId = track.id;
@@ -908,10 +971,10 @@ export class PlaybackSession {
         this.engineShouldPlay = false;
         const nextId = ended.endedTrackId;
         const timing = nextId == null ? null : this.beginPlaybackTiming(nextId, 'ended-to-playing');
-        const prepared = this.prepared;
-        const nextPreview = !preview && prepared && prepared.track.id === nextId &&
-          !prepared.audio.error && prepared.audio.readyState >= 3
-          ? this.previewTrack(prepared.track) : null;
+        // A known successor can start loading on the current lease even if it
+        // was not prebuffered. Reuse the same guarded preview/rollback as Next.
+        const next = nextId == null ? undefined : this.tracks.get(nextId);
+        const nextPreview = !preview && next ? this.previewTrack(next) : null;
         this.send(({ session }) => this.hasLease() &&
           (preview ? this.endedSession !== null && sameTimeline(this.endedSession, session) && session.trackId === trackId
             : sameTimeline(ended, session) || (seekId !== undefined && session.timelineRevision === seekId))
@@ -956,6 +1019,7 @@ export class PlaybackSession {
     this.needsGesture = false;
     this.endedSession = null;
     this.transport = null;
+    this.sentTransport = null;
     if (this.pendingSeek?.local) this.cancelSeeks();
     engine.dispose();
     return position;
