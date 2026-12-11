@@ -1,5 +1,6 @@
 import type { RepeatMode } from '../features/player/PlayerStore';
 import { ApiError, BASE_URL } from './api';
+import { recordCommandHeaders, recordPlaybackTiming, startCommandTiming } from './playbackTiming';
 
 export type DevicePlatform = 'browser' | 'telegram';
 
@@ -68,10 +69,11 @@ export class PlaybackApiError extends ApiError {
   }
 }
 
-async function fetchPlayback(path: string, token: string, init: RequestInit) {
+async function fetchPlayback(path: string, token: string, init: RequestInit, onHeaders?: (response: Response) => void) {
   const headers = new Headers(init.headers);
   headers.set('Authorization', `Bearer ${token}`);
   const result = await fetch(`${BASE_URL}/playback${path}`, { cache: 'no-store', ...init, headers });
+  onHeaders?.(result);
   if (!result.ok) {
     const body = await result.json().catch(() => null);
     throw new PlaybackApiError(result.status, body?.error ?? `API error ${result.status}`, body?.snapshot);
@@ -80,15 +82,19 @@ async function fetchPlayback(path: string, token: string, init: RequestInit) {
 }
 
 export function playbackApi(token: string, credentials: DeviceCredentials) {
-  async function post(path: string, payload: object, signal?: AbortSignal, keepalive?: boolean) {
+  async function post(path: string, payload: object, signal?: AbortSignal, keepalive?: boolean, type?: PlaybackCommand['type']) {
+    const startedAt = type ? startCommandTiming(type) : undefined;
     const result = await fetchPlayback(path, token, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...credentials, ...payload }),
       signal,
       keepalive,
-    });
-    return result.json() as Promise<PlaybackSnapshot>;
+    }, type && startedAt !== undefined ? response => recordCommandHeaders(type, startedAt, response) : undefined);
+    const decodeStarted = type ? performance.now() : undefined;
+    const snapshot = await result.json() as PlaybackSnapshot;
+    if (type && decodeStarted !== undefined) recordPlaybackTiming('command-decode-' + type, decodeStarted);
+    return snapshot;
   }
 
   return {
@@ -100,7 +106,7 @@ export function playbackApi(token: string, credentials: DeviceCredentials) {
       post('/heartbeat', options, signal),
     command: (expectedVersion: number, command: PlaybackCommand, options: {
       signal?: AbortSignal; keepalive?: boolean; ownerEpoch?: string | null;
-    } = {}) => post('/command', { expectedVersion, command, ownerEpoch: options.ownerEpoch }, options.signal, options.keepalive),
+    } = {}) => post('/command', { expectedVersion, command, ownerEpoch: options.ownerEpoch }, options.signal, options.keepalive, command.type),
     acknowledge: (expectedVersion: number, position: number | undefined, signal: AbortSignal, ownerEpoch?: string | null) =>
       post('/ack', { expectedVersion, position, ownerEpoch }, signal),
     detach: (expectedVersion: number | undefined, position: number | undefined, ownerEpoch?: string | null) =>

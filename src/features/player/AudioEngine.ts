@@ -1,4 +1,5 @@
 import type { PlayerStatus, Track } from '../../types/track';
+import { recordPlaybackTiming } from '../../services/playbackTiming';
 
 interface AudioCallbacks {
   onStatus: (status: PlayerStatus) => void;
@@ -17,16 +18,6 @@ interface AudioCallbacks {
 const mediaActions: MediaSessionAction[] = [
   'play', 'pause', 'stop', 'previoustrack', 'nexttrack', 'seekto', 'seekforward', 'seekbackward',
 ];
-
-export function recordPlaybackTiming(name: string, start: number) {
-  const entry = `playback:${name}`;
-  try {
-    performance.clearMeasures(entry);
-    performance.measure(entry, { start });
-  } catch {
-    // Some WebViews only support the original User Timing API.
-  }
-}
 
 const audioLoadTimes = new WeakMap<HTMLAudioElement, number>();
 

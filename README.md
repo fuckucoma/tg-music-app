@@ -30,6 +30,18 @@ Each live page has its own playback connection. The picker only lists connected 
 
 Deploy the updated playback API and its pending Prisma migration before deploying this frontend.
 
+## Diagnosing a slow remote Next
+
+In the controller's browser DevTools, run this after reproducing the delay:
+
+```js
+performance.getEntriesByType('measure')
+  .filter(entry => entry.name.startsWith('playback:') && /(?:-next$|server-next-)/.test(entry.name))
+  .map(({ name, duration }) => [name, Math.round(duration)])
+```
+
+`command-queue-next` is time waiting for earlier local commands; `command-ready-next` is preparation such as initial registration. `command-headers-next` covers dispatch to HTTP response headers. If the API provides timing, `server-next-*` shows server stages and `command-outside-api-next` estimates work outside those server stages, including browser preflight, network, proxy and response overhead. In Network, the response's `Server-Timing` header includes transaction attempts. Transaction timings overlap their query-level breakdown. Do not copy request authorization or credentials.
+
 ## Project structure
 
 - `src/app` starts the app and owns the shared player provider.

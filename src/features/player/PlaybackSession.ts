@@ -4,7 +4,8 @@ import {
   type DeviceCredentials, type DevicePlatform, type PlaybackCommand, type PlaybackDevice, type PlaybackSnapshot,
 } from '../../services/playback';
 import type { PlayerStatus, Track } from '../../types/track';
-import { AudioEngine, preloadAudio, recordPlaybackTiming, unloadAudio } from './AudioEngine';
+import { recordPlaybackTiming } from '../../services/playbackTiming';
+import { AudioEngine, preloadAudio, unloadAudio } from './AudioEngine';
 import { newPlaybackId } from './deviceIdentity';
 import { createPlaybackProgress } from './PlaybackProgress';
 import type { RepeatMode } from './PlayerStore';
@@ -864,6 +865,7 @@ export class PlaybackSession {
     this.queuedCommands++;
     if (preview) this.pendingPreviews.add(preview);
     this.commands = this.commands.catch(() => {}).then(async () => {
+      const dequeuedAt = performance.now();
       if (!this.running || generation !== this.generation) return;
       if (!this.registered || !this.snapshot) await this.refresh();
       if (!this.running || generation !== this.generation) return;
@@ -878,7 +880,10 @@ export class PlaybackSession {
         const command = createCommand(snapshot);
         if (!command) return;
         const startedAt = performance.now();
-        if (snapshot === base) recordPlaybackTiming(`command-queue-${command.type}`, queuedAt);
+        if (snapshot === base) {
+          recordPlaybackTiming(`command-queue-${command.type}`, queuedAt, dequeuedAt);
+          recordPlaybackTiming(`command-ready-${command.type}`, dequeuedAt, startedAt);
+        }
         const session = snapshot.session;
         if (preview) preview.sentVersion = session.version;
         const ownerEpoch = session.activeDeviceId === this.deviceId ? session.ownerEpoch : undefined;

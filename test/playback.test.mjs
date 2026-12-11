@@ -689,6 +689,46 @@ test('current-track lookup does not wait behind the queue or a superseded select
   assert.equal(phone.getView().mode, 'remote');
 });
 
+test('remote Next separates time queued, response headers, and database timings', async (t) => {
+  const { audible, makePlayer } = browser(t);
+  let releasePreviousResponse;
+  const next = { ...track, id: 33, streamUrl: fixtureUrl + '/audio/33' };
+  const tracks = [track, next];
+  const api = server(t, audible, undefined, async (_path, body, signal) => {
+    if (body.command?.type === 'setRepeat') return new Promise(resolve => {
+      releasePreviousResponse = resolve;
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+    if (body.command?.type === 'next') {
+      await setTimeout(85, undefined, { signal });
+      return Response.json(api.status(), { headers: {
+        'Server-Timing': 'auth;dur=3.0, tx;dur=18.3, catalog;dur=5.2, total;dur=35.0, unknown;dur=987.0',
+      } });
+    }
+  });
+  const desktop = makePlayer('desktop', tracks);
+  const phone = makePlayer('phone', tracks);
+  await eventually(() => phone.getView().devices.length === 2, 'registered both players');
+  desktop.play(track, tracks);
+  await eventually(() => phone.getView().status === 'playing', 'verified playback');
+  phone.cycleRepeat();
+  await eventually(() => releasePreviousResponse && phone.getView().repeat === 'all', 'previous command published; HTTP still waiting');
+  phone.playNext();
+  await setTimeout(120);
+  assert.equal(api.commands.some(item => item.type === 'next'), false, 'a command still waits its turn on the controller');
+  releasePreviousResponse();
+  const measured = name => performance.getEntriesByName('playback:' + name).at(-1)?.duration;
+  await eventually(() => measured('command-decode-next') !== undefined && api.session.trackId === next.id,
+    'response and stage durations recorded');
+  assert.ok(measured('command-queue-next') >= 110);
+  assert.ok(measured('command-ready-next') >= 0);
+  assert.ok(measured('command-headers-next') >= 75);
+  assert.ok(measured('command-outside-api-next') >= 40);
+  assert.ok(Math.abs(measured('server-next-catalog') - 5.2) < 0.001);
+  assert.ok(Math.abs(measured('server-next-tx') - 18.3) < 0.001);
+  assert.equal(measured('server-next-unknown'), undefined);
+});
+
 test('remote Previous preserves a second tap even when a restart and the network are slow', async (t) => {
   const { audible, makePlayer } = browser(t);
   let deliverRestart;
