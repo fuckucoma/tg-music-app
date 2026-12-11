@@ -233,6 +233,8 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
     queue: [], queueIndex: -1, playing: false, shuffle: false, repeat: 'none',
   };
   let reachable = true;
+  let eventsAvailable = true;
+  let eventConnections = 0;
   let projectedExtra = 0;
   let lastServerTime = 0;
   const status = () => {
@@ -242,6 +244,7 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
     else {
       snapshot.anchorPosition = snapshot.position;
       snapshot.nextTrackId = snapshot.queue[(snapshot.queueIndex + 1) % snapshot.queue.length] ?? null;
+      snapshot.previousTrackId = snapshot.queue[Math.max(0, snapshot.queueIndex - 1)] ?? null;
       snapshot.endedTrackId = snapshot.repeat === 'one' ? snapshot.trackId
         : snapshot.repeat === 'all' ? snapshot.nextTrackId
         : snapshot.queue[snapshot.queueIndex + 1] ?? null;
@@ -259,9 +262,11 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
     assert.equal(url.search, '');
     if (!reachable) throw new TypeError('Offline');
     if (url.pathname === '/playback/events') {
+      eventConnections++;
+      if (!eventsAvailable) return Response.json({}, { status: 503 });
       const body = new ReadableStream({ start(stream) {
         streams.add(stream);
-        parameters.signal.addEventListener('abort', () => { streams.delete(stream); stream.close(); }, { once: true });
+        parameters.signal.addEventListener('abort', () => { if (streams.delete(stream)) stream.close(); }, { once: true });
         emit(status());
       } });
       return new Response(body, { headers: { 'Content-Type': 'text/event-stream' } });
@@ -304,6 +309,14 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
         session.shuffle = command.shuffle;
       } else if (command.type === 'setRepeat') {
         session.repeat = command.repeat;
+      } else if (command.type === 'previous') {
+        if (command.skipRestart || session.position + projectedExtra <= 3) {
+          session.queueIndex = Math.max(0, session.queueIndex - 1);
+          session.trackId = session.queue[session.queueIndex];
+        }
+        session.position = 0;
+        session.positionAt = Date.now();
+        session.timelineRevision = crypto.randomUUID();
       } else if (command.type === 'next' || command.type === 'ended') {
         if (command.type === 'next' || session.repeat !== 'one') {
           session.queueIndex = (session.queueIndex + 1) % session.queue.length;
@@ -342,6 +355,12 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
   return {
     session, status, emit, commands,
     get activeStreams() { return streams.size; },
+    get eventConnections() { return eventConnections; },
+    closeEvents() {
+      for (const stream of streams) stream.close();
+      streams.clear();
+    },
+    setEventsAvailable: (value) => { eventsAvailable = value; },
     get waitingHandoffs() { return handoffWaiters.size; },
     setProjectedExtra: (value) => { projectedExtra = value; },
     setReachable: (value) => { reachable = value; },
@@ -393,6 +412,141 @@ test('current-track lookup does not wait behind the queue or a superseded select
   await setImmediate();
   assert.equal([...audible][0].src, second.streamUrl);
   assert.equal(phone.getView().mode, 'remote');
+});
+
+test('remote Previous preserves a second tap even when a restart and the network are slow', async (t) => {
+  const { audible, makePlayer } = browser(t);
+  let deliverRestart;
+  const api = server(t, audible, (_path, signal, body) => {
+    if (body.command?.type === 'seek') return new Promise(resolve => {
+      deliverRestart = resolve;
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+  });
+  const second = { ...track, id: 21, streamUrl: fixtureUrl + '/audio/21' };
+  const tracks = [track, second];
+  const desktop = makePlayer('desktop', tracks);
+  const phone = makePlayer('phone', tracks);
+  await eventually(() => phone.getView().devices.length === 2, 'registered both players');
+  desktop.play(second, tracks);
+  await eventually(() => phone.getView().status === 'playing' && audible.size === 1, 'desktop playing second track');
+  api.session.position = 30;
+  const [audio] = audible;
+  audio.time = 30;
+  api.emit();
+  await eventually(() => phone.progress.get() > .2, 'remote position updated');
+
+  phone.playPrev();
+  assert.equal(phone.progress.get(), 0, 'first tap shows the restart while it is in flight');
+  await eventually(() => deliverRestart, 'restart request was sent');
+  phone.playPrev();
+  api.setProjectedExtra(7);
+  deliverRestart();
+  await eventually(() => desktop.getView().currentTrack?.id === track.id && [...audible][0]?.src === track.streamUrl,
+    'second tap switches the PC to the previous track even after the 3s heuristic');
+  assert.deepEqual(api.commands.slice(1).map(command => command.type), ['seek', 'previous']);
+  assert.equal(api.commands.at(-1).skipRestart, true);
+  assert.equal(api.session.activeDeviceId, 'desktop');
+  assert.equal(phone.getView().mode, 'remote');
+});
+
+test('leased Previous restarts from the actual audio time and previews the prior track before the response', async (t) => {
+  const { audible, makePlayer } = browser(t);
+  let deliverRestart;
+  let finishRestart;
+  let deliverPrevious;
+  const hold = (signal, assign) => new Promise(resolve => {
+    assign(resolve);
+    signal.addEventListener('abort', () => resolve(), { once: true });
+  });
+  const api = server(t, audible, (_path, signal, body) => {
+    if (body.command?.type === 'seek') return hold(signal, resolve => { deliverRestart = resolve; });
+    if (body.command?.type === 'previous') return hold(signal, resolve => { deliverPrevious = resolve; });
+  }, (_path, body, signal) => {
+    if (body.command?.type === 'seek') return hold(signal, resolve => { finishRestart = resolve; });
+  });
+  const second = { ...track, id: 22, streamUrl: fixtureUrl + '/audio/22' };
+  const desktop = makePlayer('desktop', [track, second]);
+  desktop.play(second, [track, second]);
+  await eventually(() => desktop.getView().status === 'playing', 'desktop playing second track');
+  await setImmediate();
+  const [audio] = audible;
+  audio.time = 40;
+  desktop.playPrev();
+  assert.equal(audio.currentTime, 0, 'restart is synchronous even if the server still thinks it is near the start');
+  await eventually(() => deliverRestart, 'restart request was sent');
+
+  desktop.playPrev();
+  assert.equal(audio.src, track.streamUrl, 'previous audio loads before even the restart response');
+  audio.time = 1.25;
+  deliverRestart();
+  await eventually(() => finishRestart && api.session.position === 0, 'restart broadcast while HTTP response is held');
+  await setImmediate();
+  assert.equal(audio.src, track.streamUrl, 'earlier restart broadcast cannot interrupt the preview');
+  assert.equal(audio.currentTime, 1.25);
+  finishRestart();
+  await eventually(() => deliverPrevious, 'previous command in flight');
+  assert.equal(api.session.trackId, second.id);
+  deliverPrevious();
+  await eventually(() => api.session.trackId === track.id, 'previous persisted');
+  assert.equal(audio.currentTime, 1.25, 'confirmation does not rewind the already-playing track');
+});
+
+test('active track metadata is retried promptly after a transient catalog failure', async (t) => {
+  const { audible, makePlayer } = browser(t);
+  const api = server(t, audible);
+  const realFetch = globalThis.fetch;
+  const second = { ...track, id: 23, streamUrl: fixtureUrl + '/audio/23' };
+  let lookupCount = 0;
+  setGlobal(t, 'fetch', (input, init) => {
+    const url = new URL(input);
+    if (url.pathname !== '/tracks/by-ids') return realFetch(input, init);
+    assert.equal(url.searchParams.get('ids'), String(second.id));
+    if (++lookupCount === 1) return Promise.resolve(Response.json({}, { status: 503 }));
+    return Promise.resolve(Response.json([second]));
+  });
+  const desktop = makePlayer('desktop', [track]);
+  const phone = makePlayer('phone', [track, second]);
+  await eventually(() => phone.getView().devices.length === 2, 'registered both players');
+  desktop.play(track);
+  await eventually(() => phone.getView().status === 'playing' && audible.size === 1, 'initial playback');
+  phone.play(second, [second]);
+  await eventually(() => desktop.getView().currentTrack?.id === second.id && [...audible][0]?.src === second.streamUrl,
+    'retry does not wait for the next heartbeat', 2_500);
+  assert.equal(lookupCount, 2);
+  assert.equal(api.session.activeDeviceId, 'desktop');
+  assert.ok(performance.getEntriesByName('playback:snapshot-to-playing').at(-1)?.duration >= 700,
+    'output timing includes the metadata retry, not just media decode');
+});
+
+test('leased output picks up remote commands promptly when only the event stream is unavailable', async (t) => {
+  const { audible, makePlayer } = browser(t);
+  const api = server(t, audible);
+  const desktop = makePlayer('desktop');
+  const phone = makePlayer('phone');
+  await eventually(() => phone.getView().devices.length === 2, 'registered both players');
+  desktop.play(track);
+  await eventually(() => audible.size === 1 && phone.getView().status === 'playing', 'both saw desktop playing');
+  api.setEventsAvailable(false);
+  api.closeEvents();
+  await setTimeout(100); // Let the first recovery refresh finish before the phone sends its next command.
+  phone.play(track);
+  await eventually(() => !api.session.playing, 'phone command accepted over HTTP');
+  await eventually(() => audible.size === 0, 'active output polls without waiting four seconds', 3_100);
+  assert.equal(api.session.activeDeviceId, 'desktop');
+});
+
+test('a mature playback stream reconnects quickly after a clean planned EOF', async (t) => {
+  const { audible, makePlayer } = browser(t);
+  const realNow = performance.now.bind(performance);
+  let elapsed = 0;
+  setGlobal(t, 'performance', { now: () => realNow() + elapsed });
+  const api = server(t, audible);
+  const player = makePlayer('desktop');
+  await eventually(() => player.getView().devices.length === 1 && api.activeStreams === 1, 'event stream started');
+  elapsed = 60_000;
+  api.closeEvents();
+  await eventually(() => api.eventConnections === 2 && api.activeStreams === 1, 'normal rotation does not back off', 650);
 });
 
 test('natural Next starts loading and playing a known but uncached track without waiting for the server', async (t) => {

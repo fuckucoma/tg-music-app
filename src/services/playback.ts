@@ -35,6 +35,7 @@ export interface PlaybackSnapshot {
     queue: number[];
     queueIndex: number;
     nextTrackId?: number | null;
+    previousTrackId?: number | null;
     endedTrackId?: number | null;
     playing: boolean;
     position: number;
@@ -51,7 +52,8 @@ export type PlaybackCommand =
   | { type: 'play'; trackId?: number; queue?: number[]; position?: number }
   | { type: 'pause' | 'release'; position?: number }
   | { type: 'seek'; position: number; seekId?: string }
-  | { type: 'next' | 'previous' }
+  | { type: 'next' }
+  | { type: 'previous'; skipRestart?: boolean }
   | { type: 'ended'; trackId: number }
   | { type: 'setShuffle'; shuffle: boolean }
   | { type: 'setRepeat'; repeat: RepeatMode }
