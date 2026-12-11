@@ -194,6 +194,18 @@ export class AudioEngine {
     this.audio.volume = volume;
   }
 
+  clearTrack() {
+    this.hasTrack = false;
+    this.wantsPlayback = false;
+    this.requestId++;
+    this.pendingPosition = null;
+    // Abort the superseded media request without throwing away the element
+    // that was already permitted to play on this device.
+    unloadAudio(this.audio);
+    this.callbacks.onDuration(0);
+    this.setStatus('paused');
+  }
+
   dispose() {
     this.hasTrack = false;
     this.wantsPlayback = false;

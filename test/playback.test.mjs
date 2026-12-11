@@ -194,6 +194,15 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
   let eventConnections = 0;
   let projectedExtra = 0;
   let lastServerTime = 0;
+  let shuffledTrackIds = [];
+  const missingTracks = new Set();
+  const nextCandidates = (snapshot, ended = false) => {
+    const order = snapshot.shuffle && shuffledTrackIds.length === snapshot.queue.length ? shuffledTrackIds : snapshot.queue;
+    if (ended && snapshot.repeat === 'one') return [snapshot.trackId];
+    const index = order.indexOf(snapshot.trackId);
+    return ended && snapshot.repeat === 'none' ? order.slice(index + 1)
+      : order.slice(index + 1).concat(order.slice(0, index + 1));
+  };
   const status = () => {
     const serverTime = lastServerTime = Math.max(Date.now(), lastServerTime + 1);
     const snapshot = { ...session, leaseUntil: session.activeDeviceId && (expiredOwner ? expiredLeaseUntil : serverTime + 30_000) };
@@ -203,11 +212,9 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
       delete snapshot.ownerEpoch;
     } else {
       snapshot.anchorPosition = snapshot.position;
-      snapshot.nextTrackId = snapshot.queue[(snapshot.queueIndex + 1) % snapshot.queue.length] ?? null;
+      snapshot.nextTrackId = nextCandidates(snapshot)[0] ?? null;
       snapshot.previousTrackId = snapshot.queue[Math.max(0, snapshot.queueIndex - 1)] ?? null;
-      snapshot.endedTrackId = snapshot.repeat === 'one' ? snapshot.trackId
-        : snapshot.repeat === 'all' ? snapshot.nextTrackId
-        : snapshot.queue[snapshot.queueIndex + 1] ?? null;
+      snapshot.endedTrackId = nextCandidates(snapshot, true)[0] ?? null;
     }
     if (snapshot.playing && !snapshot.pendingDeviceId) snapshot.position += projectedExtra;
     return { serverTime, session: snapshot, devices: [...devices.values()], ...(!legacy && { confirmsOwnerPresence: true }) };
@@ -315,11 +322,15 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
         session.positionAt = Date.now();
         session.timelineRevision = crypto.randomUUID();
       } else if (command.type === 'next' || command.type === 'ended') {
-        if (command.type === 'next' || session.repeat !== 'one') {
-          session.queueIndex = (session.queueIndex + 1) % session.queue.length;
-          session.trackId = session.queue[session.queueIndex];
+        const fromEnded = command.type === 'ended';
+        const selected = nextCandidates(session, fromEnded).find(id => !missingTracks.has(id));
+        if (selected !== undefined) {
+          session.queueIndex = session.queue.indexOf(selected);
+          session.trackId = selected;
+        } else {
+          session.playing = false;
         }
-        session.position = 0;
+        session.position = selected === undefined && fromEnded ? session.duration : 0;
         session.positionAt = Date.now();
         session.timelineRevision = crypto.randomUUID();
       }
@@ -369,6 +380,8 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
       streams.clear();
     },
     setEventsAvailable: (value) => { eventsAvailable = value; },
+    setShuffleOrder: (ids) => { shuffledTrackIds = ids; },
+    removeTrack: (id) => { missingTracks.add(id); },
     setWitnessAvailable: (value) => { witnessAvailable = value; },
     expireOwner() {
       // Time passes while the persisted deadline stays unchanged.
@@ -902,6 +915,328 @@ test('rapid Play B then Next starts C on the owner while B is still in flight', 
   assert.deepEqual(api.commands.map(command => command.type), ['play', 'play', 'next', 'seek']);
   assert.equal(audio.currentTime, 30, 'C confirmation does not rewind the audio');
   assert.equal(loadCalls.filter(url => url === c.streamUrl).length, 1);
+});
+
+test('five rapid local Next taps keep every command but never load intermediate confirmations', async (t) => {
+  const { audible, loadCalls, makePlayer } = browser(t);
+  const queue = [track, ...[41, 42, 43, 44, 45, 46].map(id => ({
+    ...track, id, streamUrl: fixtureUrl + '/audio/' + id,
+  }))];
+  const final = queue[5];
+  let releaseFirst, delayedSnapshot;
+  const api = server(t, audible, undefined, (_path, body, signal) => {
+    if (body.command?.type !== 'next' || delayedSnapshot) return;
+    delayedSnapshot = api.status();
+    return new Promise(resolve => {
+      releaseFirst = resolve;
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+  });
+  const player = makePlayer('desktop', queue);
+  player.play(track, queue);
+  await eventually(() => player.getView().status === 'playing', 'A started');
+  await setImmediate();
+
+  player.playNext();
+  await eventually(() => releaseFirst && [...audible][0]?.src === queue[1].streamUrl, 'first Next committed but HTTP still held');
+  for (let i = 0; i < 4; i++) player.playNext();
+  await eventually(() => [...audible][0]?.src === final.streamUrl, 'the latest local target loads before the held HTTP');
+  assert.equal(api.session.trackId, queue[1].id);
+  assert.deepEqual(loadCalls.filter(Boolean), [track.streamUrl, queue[1].streamUrl, final.streamUrl]);
+  releaseFirst();
+  await eventually(() => api.session.trackId === final.id && player.getView().status === 'playing', 'all five clicks confirmed');
+  api.emit(delayedSnapshot);
+  await setImmediate();
+  assert.equal(api.commands.filter(command => command.type === 'next').length, 5);
+  assert.equal(player.getView().currentTrack?.id, final.id);
+  assert.deepEqual(loadCalls.filter(Boolean), [track.streamUrl, queue[1].streamUrl, final.streamUrl]);
+});
+
+test('shuffled Next burst skips a missing track and loads only the authoritative final source', async (t) => {
+  const { audible, loadCalls, makePlayer } = browser(t);
+  const queue = [track, ...[51, 52, 53, 54, 55].map(id => ({
+    ...track, id, streamUrl: fixtureUrl + '/audio/' + id,
+  }))];
+  const shuffled = [queue[0], queue[3], queue[1], queue[4], queue[2], queue[5]];
+  let releaseFirst, heldFinal;
+  let nextCount = 0;
+  const api = server(t, audible, (_path, signal, body) => {
+    if (body.command?.type !== 'next' || ++nextCount !== 1) return;
+    return new Promise(resolve => {
+      releaseFirst = resolve;
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+  }, (_path, body, signal) => {
+    if (body.command?.type !== 'next' || nextCount !== 3) return;
+    return new Promise(resolve => {
+      heldFinal = resolve;
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+  });
+  const player = makePlayer('desktop', queue);
+  player.play(track, queue);
+  await eventually(() => player.getView().status === 'playing', 'A started');
+  api.setShuffleOrder(shuffled.map(item => item.id));
+  player.toggleShuffle();
+  await eventually(() => player.getView().shuffle, 'server shuffle selected');
+  await setImmediate();
+
+  api.removeTrack(shuffled[2].id);
+  player.playNext();
+  await eventually(() => releaseFirst && audible.size === 1, 'server-supplied first shuffle successor');
+  player.playNext();
+  player.playNext();
+  assert.equal(audible.size, 0, 'superseded audio is stopped while the shuffle target is unknown');
+  assert.equal(player.getView().status, 'loading');
+  releaseFirst();
+  const final = shuffled[4];
+  await eventually(() => heldFinal && [...audible][0]?.src === final.streamUrl, 'final shuffled target loaded from SSE');
+  heldFinal();
+  await eventually(() => player.getView().status === 'playing', 'final native source settled');
+  assert.deepEqual(loadCalls.filter(Boolean), [track.streamUrl, shuffled[1].streamUrl, final.streamUrl]);
+  assert.equal(api.commands.filter(command => command.type === 'next').length, 3);
+});
+
+test('manual Next wraps with repeat off and does not reload the same source in a one-track queue', async (t) => {
+  const { audible, loadCalls, makePlayer } = browser(t);
+  const api = server(t, audible);
+  const b = { ...track, id: 61, streamUrl: fixtureUrl + '/audio/61' };
+  const player = makePlayer('desktop', [track, b]);
+  player.play(b, [track, b]);
+  await eventually(() => player.getView().status === 'playing', 'last item started');
+  await setImmediate();
+  player.playNext();
+  await eventually(() => api.session.trackId === track.id, 'manual Next wraps even with repeat disabled');
+  await setImmediate();
+
+  const single = { ...track, id: 62, streamUrl: fixtureUrl + '/audio/62' };
+  player.rememberCatalog([single]);
+  player.play(single, [single]);
+  await eventually(() => api.session.trackId === single.id && [...audible][0]?.src === single.streamUrl, 'one-item queue active');
+  await setImmediate();
+  const [audio] = audible;
+  audio.time = 17;
+  player.playNext();
+  assert.equal(audio.currentTime, 0, 'same source restarts without waiting');
+  player.playNext();
+  player.playNext();
+  await eventually(() => api.commands.filter(command => command.type === 'next').length === 4, 'all taps reached server');
+  await setImmediate();
+  assert.equal(loadCalls.filter(url => url === single.streamUrl).length, 1, 'the same URL stays loaded');
+  assert.equal(audible.size, 1);
+});
+
+test('a superseded source ending during a manual Next burst does not skip an extra track', async (t) => {
+  const { audible, loadCalls, makePlayer } = browser(t);
+  const queue = [track, ...[63, 64, 65].map(id => ({ ...track, id, streamUrl: fixtureUrl + '/audio/' + id }))];
+  let releaseFirst;
+  let once = false;
+  const api = server(t, audible, (_path, signal, body) => {
+    if (body.command?.type !== 'next' || once) return;
+    once = true;
+    return new Promise(resolve => {
+      releaseFirst = resolve;
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+  });
+  const player = makePlayer('desktop', queue);
+  player.play(track, queue);
+  await eventually(() => player.getView().status === 'playing', 'A started');
+  await setImmediate();
+
+  player.playNext();
+  await eventually(() => releaseFirst && [...audible][0]?.src === queue[1].streamUrl, 'B speculative');
+  const [audio] = audible;
+  audio.time = 120;
+  audio.paused = audio.ended = true;
+  audible.delete(audio);
+  audio.dispatchEvent(new Event('ended'));
+  player.playNext();
+  releaseFirst();
+  await eventually(() => api.session.trackId === queue[2].id && player.getView().status === 'playing', 'two manual taps reach C');
+  await setImmediate();
+  assert.deepEqual(api.commands.map(command => command.type), ['play', 'next', 'next']);
+  assert.deepEqual(loadCalls.filter(Boolean), queue.slice(0, 3).map(item => item.streamUrl));
+});
+
+test('a late command response after commit does not cause a relative Next to be replayed', async (t) => {
+  const { audible, loadCalls, makePlayer } = browser(t);
+  const queue = [track, ...[67, 68, 69, 70].map(id => ({ ...track, id, streamUrl: fixtureUrl + '/audio/' + id }))];
+  let failFirst; let once = false;
+  const api = server(t, audible, undefined, (_path, body, signal) => {
+    if (body.command?.type !== 'next' || once) return;
+    once = true;
+    return new Promise(resolve => {
+      failFirst = () => resolve(Response.json({}, { status: 503 }));
+      signal.addEventListener('abort', failFirst, { once: true });
+    });
+  });
+  const player = makePlayer('desktop', queue);
+  player.play(track, queue);
+  await eventually(() => player.getView().status === 'playing', 'A started');
+  await setImmediate();
+  player.playNext();
+  await eventually(() => failFirst && api.session.trackId === queue[1].id, 'B already committed');
+  player.playNext();
+  player.playNext();
+  await eventually(() => [...audible][0]?.src === queue[3].streamUrl, 'last known target is local');
+  failFirst();
+  await eventually(() => api.session.trackId === queue[3].id && player.getView().status === 'playing', 'accepted once per tap');
+  await setImmediate();
+  assert.equal(api.commands.filter(command => command.type === 'next').length, 3);
+  assert.deepEqual(loadCalls.filter(Boolean), [track.streamUrl, queue[1].streamUrl, queue[3].streamUrl]);
+});
+
+test('queued local Next taps cannot change playback after a handoff', async (t) => {
+  const { audible, loadCalls, makePlayer } = browser(t);
+  const queue = [track, ...[71, 72, 73].map(id => ({ ...track, id, streamUrl: fixtureUrl + '/audio/' + id }))];
+  let releaseFirst; let once = false;
+  const api = server(t, audible, undefined, (_path, body, signal) => {
+    if (body.command?.type !== 'next' || once) return;
+    once = true;
+    return new Promise(resolve => {
+      releaseFirst = resolve;
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+  });
+  const desktop = makePlayer('desktop', queue);
+  const phone = makePlayer('phone', queue);
+  desktop.play(track, queue);
+  await eventually(() => desktop.getView().status === 'playing' && phone.getView().status === 'playing', 'desktop is the single output');
+  await setImmediate();
+  desktop.playNext();
+  await eventually(() => releaseFirst && api.session.trackId === queue[1].id, 'first Next in flight');
+  desktop.playNext();
+  desktop.playNext();
+  phone.takeOver();
+  await eventually(() => phone.getView().mode === 'active' && phone.getView().status === 'playing', 'output and permission handed off');
+  releaseFirst();
+  await setImmediate();
+  assert.equal(desktop.getView().mode, 'remote');
+  assert.equal(api.commands.filter(command => command.type === 'next').length, 1);
+  assert.equal(api.session.trackId, queue[1].id);
+  assert.equal(audible.size, 1);
+  assert.equal(loadCalls.includes(queue[3].streamUrl), false, 'scheduled old-owner preview cannot run after its fence');
+});
+
+test('a scrub and Media Session Pause follow the latest deferred Next, not the old source', async (t) => {
+  const { audible, makePlayer } = browser(t);
+  const handlers = new Map();
+  setGlobal(t, 'navigator', { mediaSession: {
+    setActionHandler(action, handler) { handlers.set(action, handler); },
+    setPositionState: noop, playbackState: 'none',
+  } });
+  const queue = [track, ...[74, 75, 76].map(id => ({ ...track, id, streamUrl: fixtureUrl + '/audio/' + id }))];
+  let releaseFirst;
+  let once = false;
+  const api = server(t, audible, (_path, signal, body) => {
+    if (body.command?.type !== 'next' || once) return;
+    once = true;
+    return new Promise(resolve => {
+      releaseFirst = resolve;
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+  });
+  const player = makePlayer('desktop', queue);
+  player.play(track, queue);
+  await eventually(() => player.getView().status === 'playing', 'A started');
+  await setImmediate();
+
+  player.playNext();
+  await eventually(() => releaseFirst && [...audible][0]?.src === queue[1].streamUrl, 'B is playing but not yet confirmed');
+  const [audio] = audible;
+  audio.time = 5;
+  player.playNext();
+  player.seek(.25);
+  handlers.get('pause')();
+  assert.equal(audio.currentTime, 5, 'the old source was not scrubbed');
+  assert.equal(audible.size, 0, 'media pause acts before the queue drains');
+  releaseFirst();
+  await eventually(() => api.session.trackId === queue[2].id && api.session.position === 30 && !api.session.playing,
+    'C receives its seek and pause in order');
+  await setImmediate();
+  assert.equal(audio.src, queue[2].streamUrl);
+  assert.equal(audio.currentTime, 30, 'local C receives the same seek as the server');
+  assert.equal(player.getView().status, 'paused');
+  assert.deepEqual(api.commands.map(command => command.type), ['play', 'next', 'next', 'seek', 'pause']);
+});
+
+test('409 and expired auth do not replay a held Next burst', async (t) => {
+  const { audible, makePlayer } = browser(t);
+  const queue = [track, ...[77, 78, 79, 80].map(id => ({ ...track, id, streamUrl: fixtureUrl + '/audio/' + id }))];
+  let releaseFirst;
+  let count = 0;
+  const api = server(t, audible, (_path, signal, body) => {
+    if (body.command?.type !== 'next') return;
+    count++;
+    if (count === 2) return Response.json({ snapshot: api.status() }, { status: 409 });
+    if (count === 3) return Response.json({}, { status: 401 });
+    if (count !== 1) return;
+    return new Promise(resolve => {
+      releaseFirst = resolve;
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+  });
+  const player = makePlayer('desktop', queue);
+  player.play(track, queue);
+  await eventually(() => player.getView().status === 'playing', 'A started');
+  await setImmediate();
+  player.playNext();
+  await eventually(() => releaseFirst, 'first Next sent');
+  player.playNext();
+  player.playNext();
+  player.playNext();
+  releaseFirst();
+  await eventually(() => count === 3 && audible.size === 0, '401 stops output and stops the rest of the queue');
+  await setImmediate();
+  assert.equal(api.session.trackId, queue[1].id);
+  assert.equal(count, 3, 'neither the conflict nor the final queued tap is replayed after authorization fails');
+});
+
+test('rapid Next supersedes a slow lookup before any intermediate file can start loading', async (t) => {
+  const { audible, loadCalls, makePlayer } = browser(t);
+  const rows = new Map([81, 82, 83].map(id => [id, { ...track, id, streamUrl: fixtureUrl + '/audio/' + id }]));
+  let releaseFirst, firstLookup; let once = false;
+  const singles = [];
+  const api = server(t, audible, undefined, (_path, body, signal) => {
+    if (body.command?.type !== 'next' || once) return;
+    once = true;
+    return new Promise(resolve => {
+      releaseFirst = resolve;
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+  });
+  const request = globalThis.fetch;
+  setGlobal(t, 'fetch', (input, init) => {
+    const url = new URL(input);
+    if (url.pathname !== '/tracks/by-ids') return request(input, init);
+    const ids = url.searchParams.get('ids').split(',').map(Number);
+    const result = () => Response.json(ids.map(id => rows.get(id)));
+    if (ids.length === 1) singles.push(ids[0]);
+    if (ids.length > 1 || ids[0] === 81) return new Promise(resolve => {
+      if (ids.length === 1) firstLookup = init.signal;
+      init.signal.addEventListener('abort', () => resolve(result()), { once: true });
+    });
+    return Promise.resolve(result());
+  });
+  const player = makePlayer('desktop');
+  player.play(track);
+  await eventually(() => player.getView().status === 'playing', 'A started');
+  await setImmediate();
+  api.session.queue = [track.id, ...rows.keys()];
+  api.session.version++;
+  api.emit();
+  await setImmediate();
+  player.playNext();
+  await eventually(() => releaseFirst && firstLookup, 'B committed but its metadata and HTTP are both held');
+  player.playNext();
+  player.playNext();
+  assert.equal(firstLookup.aborted, true, 'obsolete foreground lookup was canceled');
+  releaseFirst();
+  await eventually(() => api.session.trackId === 83 && [...audible][0]?.src === rows.get(83).streamUrl,
+    'latest confirmed track loaded');
+  assert.deepEqual(singles, [81, 83]);
+  assert.deepEqual(loadCalls.filter(Boolean), [track.streamUrl, rows.get(83).streamUrl]);
 });
 
 test('direct third selection does not wait behind a response already committed over SSE', async (t) => {
