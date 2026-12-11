@@ -21,6 +21,9 @@ const currentLookupTimeout = 5_000;
 const firstCurrentLookupRetry = 750;
 const maxCurrentLookupRetry = 6_000;
 const previousRestartThreshold = 3;
+const maxPendingTrackPreviews = 3;
+const startupOwnerCheckWindow = 6_000;
+const ownerPresenceCooldown = 750;
 const requestTimeout = 12_000;
 const deadlineMargin = 750;
 const queueLimit = 300;
@@ -41,6 +44,8 @@ interface PlaybackView {
   devices: PlaybackDevice[];
   activeDeviceId: string | null;
   pendingDeviceId: string | null;
+  outputConfirmation: 'checking' | 'unconfirmed' | null;
+  coldStart: boolean;
   pendingPlayTrackId: number | null;
   needsGesture: boolean;
   notice: string | null;
@@ -49,7 +54,7 @@ interface PlaybackView {
 export const initialPlaybackView: PlaybackView = {
   currentTrack: null, queue: [], queueIndex: -1, status: 'idle', duration: 0,
   shuffle: false, repeat: 'none', mode: 'remote', connection: 'connecting', devices: [],
-  activeDeviceId: null, pendingDeviceId: null, pendingPlayTrackId: null,
+  activeDeviceId: null, pendingDeviceId: null, outputConfirmation: null, coldStart: true, pendingPlayTrackId: null,
   needsGesture: false, notice: null,
 };
 
@@ -100,7 +105,10 @@ type TransportIntent = { version: number; playing: boolean };
 type TrackPreview = {
   track: Track;
   version: number;
+  sentVersion?: number;
   previousPosition: number;
+  queue?: number[];
+  earlier: TrackPreview[];
   afterRestart?: string;
   ended?: boolean;
   transport?: TransportIntent;
@@ -132,6 +140,13 @@ export class PlaybackSession {
   private needsGesture = false;
   private registered = false;
   private registrationAttempted = false;
+  private initialOwnerChecked = false;
+  private establishedContext = false;
+  private readonly earlierConnections = new Map<string, number>();
+  private startupOutput: { deviceId: string; lastSeenAt: number; startedAt: number } | null = null;
+  private earlyOwnerPresence: PlaybackSnapshot['ownerPresence'];
+  private lastPresenceRefresh = -Infinity;
+  private presenceTimer = 0;
   private refreshInFlight: Promise<void> | null = null;
   private refreshRequested = false;
   private ackInFlight = false;
@@ -139,6 +154,7 @@ export class PlaybackSession {
   private ackPosition: number | undefined;
   private commands = Promise.resolve();
   private queuedCommands = 0;
+  private readonly pendingPreviews = new Set<TrackPreview>();
   private trackPreview: TrackPreview | null = null;
   private startPosition: number | undefined;
   private eventsAbort: AbortController | null = null;
@@ -241,6 +257,7 @@ export class PlaybackSession {
 
   play = (track: Track, trackList?: Track[]) => {
     if (!this.running) return;
+    const startingCold = !this.snapshot || this.needsFreshContext(this.snapshot);
     const resuming = this.pauseOnRestore?.session.trackId === track.id;
     if (this.engineTrackId === track.id && this.hasLease() && this.snapshot) {
       const playing = this.trackPreview ? this.engineShouldPlay
@@ -253,7 +270,7 @@ export class PlaybackSession {
     for (const item of trackList ?? []) this.tracks.set(item.id, item);
     this.tracks.set(track.id, track);
     if (this.pendingPlay?.trackId === track.id) return;
-    const pending = !this.snapshot || this.snapshot.session.trackId !== track.id || !this.isPlaying(this.snapshot)
+    const pending = startingCold || !this.snapshot || this.snapshot.session.trackId !== track.id || !this.isPlaying(this.snapshot)
       ? { trackId: track.id } : null;
     const timing = pending ? this.beginPlaybackTiming(track.id, 'play-to-playing') : null;
     if (pending) {
@@ -261,63 +278,96 @@ export class PlaybackSession {
       this.publish();
     }
 
-    const preview = this.snapshot?.session.trackId !== track.id ? this.previewTrack(track) : null;
+    const selected = this.trackPreview?.track.id ?? (startingCold ? null : this.snapshot?.session.trackId);
+    const explicitlySelecting = selected != null && selected !== track.id;
+    const queueIds = [...new Set(trackList?.map(item => item.id) ?? this.trackPreview?.queue ??
+      this.view.queue.map(item => item.id))];
+    if (!queueIds.includes(track.id)) queueIds.push(track.id);
+    const start = Math.max(0, Math.min(queueIds.indexOf(track.id), queueIds.length - queueLimit));
+    const selectedQueue = queueIds.slice(start, start + queueLimit);
+    const preview = explicitlySelecting ? this.previewTrack(track, undefined, selectedQueue) : null;
     const session = this.snapshot?.session;
     if (pending && !this.engine && !session?.pendingDeviceId &&
         (!session?.activeDeviceId || session.activeDeviceId === this.deviceId ||
           (session.leaseUntil ?? 0) <= this.serverNow)) this.prepareAudio(track);
     this.send((snapshot) => {
+      if (startingCold && this.needsFreshContext(snapshot)) {
+        return { type: 'play', trackId: track.id, queue: selectedQueue, freshStart: true };
+      }
       if (snapshot.session.trackId === track.id) {
         if (resuming) {
           this.pauseOnRestore = null;
           return { type: 'play' };
         }
+        if (this.needsOwnerConfirmation(snapshot)) return { type: 'play' };
+        if ((explicitlySelecting || startingCold) && this.isPlaying(snapshot)) return null;
         return this.isPlaying(snapshot) ? { type: 'pause' } : { type: 'play' };
       }
-      const ids = [...new Set((trackList ?? this.view.queue).map((item) => item.id))];
-      if (!ids.includes(track.id)) ids.push(track.id);
-      const start = Math.max(0, Math.min(ids.indexOf(track.id), ids.length - queueLimit));
-      return { type: 'play', trackId: track.id, queue: ids.slice(start, start + queueLimit) };
+      return { type: 'play', trackId: track.id, queue: selectedQueue };
     }, (failed) => {
       if (this.pendingPlay === pending) {
         this.pendingPlay = null;
         if (pending && this.prepared?.track.id === track.id) this.clearPreparedAudio();
       }
       if (failed || !this.hasLease() || this.engineTrackId !== track.id) this.cancelPlaybackTiming(timing);
-      this.finishPreview(preview);
-    });
+      this.finishPreview(preview, failed);
+    }, false, preview);
   };
 
   playNext = () => {
-    const nextId = this.snapshot?.session.nextTrackId;
+    if (!this.snapshot || this.needsFreshContext(this.snapshot)) return;
+    const session = this.snapshot.session;
+    const latest = this.trackPreview;
+    const queue = latest ? latest.queue : session?.queue;
+    // Before the server confirms the preview, only predict Next from an
+    // unshuffled queue we actually sent. Never infer a new shuffle order.
+    const index = latest && queue ? queue.indexOf(latest.track.id) : -1;
+    const nextId = !latest ? session?.nextTrackId
+      : session?.shuffle === false && queue && index >= 0 ? queue[(index + 1) % queue.length] : undefined;
     const track = nextId == null ? undefined : this.tracks.get(nextId);
-    const preview = track ? this.previewTrack(track) : null;
-    this.send(() => ({ type: 'next' }), () => this.finishPreview(preview));
+    const timing = track ? this.beginPlaybackTiming(track.id, 'next-to-playing') : null;
+    const preview = track ? this.previewTrack(track, undefined, queue) : null;
+    this.send(() => ({ type: 'next' }), (failed) => {
+      if (failed || this.engineTrackId !== nextId) this.cancelPlaybackTiming(timing);
+      this.finishPreview(preview, failed);
+    }, false, preview);
   };
 
-  private previewTrack(track: Track, restart?: SeekIntent): TrackPreview | null {
+  private previewTrack(track: Track, restart?: SeekIntent, queue?: number[]): TrackPreview | null {
     const session = this.snapshot?.session;
+    const prior = this.trackPreview;
     const followsRestart = restart?.local && this.queuedCommands === 1 && this.pendingSeek === restart;
-    if (!session || session.anchorPosition === undefined || session.trackId === track.id ||
-      !this.engine || this.engineTrackId !== session.trackId || !this.hasLease() ||
-      ((!followsRestart) && (this.queuedCommands || this.pendingSeek)) || this.trackPreview || this.needsGesture) return null;
-    const preview = {
-      track, version: session.version, previousPosition: this.engine.currentTime,
+    const followsTrackCommands = this.queuedCommands > 0 && this.pendingPreviews.size === this.queuedCommands &&
+      this.queuedCommands < maxPendingTrackPreviews && !this.pendingSeek && !prior?.afterRestart;
+    const engineTrackId = prior?.track.id ?? session?.trackId;
+    if (!session || session.anchorPosition === undefined || engineTrackId === track.id ||
+      !this.engine || this.engineTrackId !== engineTrackId || !this.hasLease() || this.needsGesture ||
+      (!followsRestart && !followsTrackCommands && (this.queuedCommands || this.pendingSeek || prior))) return null;
+    const preview: TrackPreview = {
+      track, version: session.version, previousPosition: this.engine.currentTime, queue,
+      earlier: prior ? [...prior.earlier, prior] : [],
       ...(followsRestart && { afterRestart: restart.id }),
     };
     this.trackPreview = preview;
     this.engineTrackId = track.id;
     this.engineShouldPlay = true;
-    this.engine.load(track, { prepared: this.takePreparedAudio(track) });
+    const prepared = this.takePreparedAudio(track);
+    if (this.prepared && !this.prepared.handoff) this.clearPreparedAudio();
+    this.engine.load(track, { prepared });
     this.publish();
     return preview;
   }
 
-  private finishPreview(preview: TrackPreview | null) {
-    if (!preview || this.trackPreview !== preview) return;
+  private finishPreview(preview: TrackPreview | null, failed = false) {
+    const latest = this.trackPreview;
+    if (!preview || !latest || (latest !== preview && (!failed || !latest.earlier.includes(preview)))) return;
+    this.startPosition = this.rollbackPosition(latest);
     this.trackPreview = null;
-    this.startPosition = preview.previousPosition;
-    this.applyAudio();
+    this.applyAudio(true);
+  }
+
+  private rollbackPosition(preview: TrackPreview) {
+    return (preview.earlier[0] ?? preview).previousPosition;
   }
 
   private prepareAudio(track: Track, handoffPosition?: number) {
@@ -363,7 +413,7 @@ export class PlaybackSession {
     if (this.playbackTiming === timing) this.playbackTiming = null;
   }
   playPrev = () => {
-    if (!this.running) return;
+    if (!this.running || this.needsFreshContext(this.snapshot)) return;
     const session = this.snapshot?.session;
     if (!session || session.trackId === null || session.previousTrackId === undefined) {
       this.send(() => ({ type: 'previous' }));
@@ -381,12 +431,15 @@ export class PlaybackSession {
     }
     const track = session.previousTrackId === null ? undefined : this.tracks.get(session.previousTrackId);
     const restart = pending?.restartFrom !== undefined ? pending : undefined;
-    const preview = track ? this.previewTrack(track, restart) : null;
-    this.send(() => ({ type: 'previous', skipRestart: true }), () => this.finishPreview(preview));
+    const preview = !this.trackPreview && track ? this.previewTrack(track, restart, session.queue) : null;
+    this.send(() => ({ type: 'previous', skipRestart: true }), (failed) => this.finishPreview(preview, failed), false, preview);
   };
   toggleShuffle = () => this.send(({ session }) => ({ type: 'setShuffle', shuffle: !session.shuffle }));
   cycleRepeat = () => this.send(({ session }) => ({ type: 'setRepeat', repeat: nextRepeat[session.repeat] }));
-  takeOver = (targetDeviceId = this.deviceId) => this.send(() => ({ type: 'transfer', targetDeviceId }));
+  takeOver = (targetDeviceId = this.deviceId) => {
+    if (!this.snapshot || this.needsFreshContext(this.snapshot)) return;
+    this.send(() => ({ type: 'transfer', targetDeviceId }));
+  };
 
   seek = (ratio: number) => {
     if (Number.isFinite(ratio)) this.queueSeek(this.view.duration * Math.min(1, Math.max(0, ratio)));
@@ -526,7 +579,9 @@ export class PlaybackSession {
       this.stopAudio();
       this.publish();
     } else if (!this.engine && this.snapshot) {
-      if (this.view.activeDeviceId && (this.snapshot.session.leaseUntil ?? 0) <= this.serverNow) this.publish();
+      if ((this.view.activeDeviceId && (this.snapshot.session.leaseUntil ?? 0) <= this.serverNow) ||
+          (this.view.outputConfirmation && !this.needsOwnerConfirmation(this.snapshot)) ||
+          (this.view.outputConfirmation === 'checking' && this.ownerCheckTimedOut())) this.publish();
       else this.publishProgress();
     } else if (this.engine) {
       this.prepareUpcomingTrack();
@@ -580,6 +635,8 @@ export class PlaybackSession {
     clearTimeout(this.heartbeatTimer);
     clearTimeout(this.claimTimer);
     clearTimeout(this.reconnectTimer);
+    clearTimeout(this.presenceTimer);
+    this.presenceTimer = 0;
     this.eventsAbort?.abort();
   }
 
@@ -629,19 +686,25 @@ export class PlaybackSession {
       let registrationError: unknown;
       if (!this.registered) {
         this.registrationAttempted = true;
-        registrationError = await this.request((signal) => this.api.register(this.deviceLabel, this.platform, signal), false, () => {
+        registrationError = await this.request((signal) => this.api.register(this.deviceLabel, this.platform, signal), false, (received) => {
           this.registered = true;
+          this.checkStartupOwner(received);
         });
         // A new controller already has a snapshot. Only the current output
         // needs an immediate heartbeat to confirm its existing lease.
-        if (this.registered && this.snapshot && this.snapshot.session.activeDeviceId !== this.deviceId) return;
+        if (this.registered && this.snapshot && this.snapshot.session.activeDeviceId !== this.deviceId) {
+          this.publish();
+          return;
+        }
       }
       if (this.registered) {
         const report = this.getReport();
         const previous = this.snapshot?.session;
         const ownerEpoch = previous?.activeDeviceId === this.deviceId ? previous.ownerEpoch : undefined;
         const isReceiving = previous?.pendingDeviceId === this.deviceId;
-        const error = await this.request((signal) => this.api.heartbeat(signal, { report, ownerEpoch }),
+        const observedDeviceIds = this.snapshot?.confirmsOwnerPresence && ownerEpoch && this.hasLease()
+          ? this.snapshot.devices.filter(device => device.online && device.id !== this.deviceId).map(device => device.id) : undefined;
+        const error = await this.request((signal) => this.api.heartbeat(signal, { report, ownerEpoch, observedDeviceIds }),
           (received) => isReceiving || received.session.ownerEpoch === ownerEpoch, () => {
           if (report) this.lastReportAt = performance.now();
         });
@@ -706,7 +769,7 @@ export class PlaybackSession {
     else void this.refresh();
   }
 
-  private async request(operation: Operation, confirmsLease: LeaseConfirmation, onSuccess?: () => void) {
+  private async request(operation: Operation, confirmsLease: LeaseConfirmation, onSuccess?: (snapshot: PlaybackSnapshot) => void) {
     if (!this.running) return;
     const controller = new AbortController();
     const lifetime = this.requestLifetime.signal;
@@ -718,7 +781,7 @@ export class PlaybackSession {
     try {
       const snapshot = await operation(controller.signal);
       if (!this.running || generation !== this.generation) return;
-      onSuccess?.();
+      onSuccess?.(snapshot);
       const confirmation = typeof confirmsLease === 'function' ? confirmsLease(snapshot) : confirmsLease;
       this.acceptSnapshot(snapshot, confirmation ? startedAt : undefined);
     } catch (error) {
@@ -790,15 +853,16 @@ export class PlaybackSession {
     }
   }
 
-  private send(createCommand: CreateCommand, onSettled?: (failed: boolean) => void, retryConflict = false) {
+  private send(createCommand: CreateCommand, onSettled?: (failed: boolean) => void, retryConflict = false, preview?: TrackPreview | null) {
     this.flushSeek();
-    this.enqueue(createCommand, onSettled, retryConflict);
+    this.enqueue(createCommand, onSettled, retryConflict, preview);
   }
 
-  private enqueue(createCommand: CreateCommand, onSettled?: (failed: boolean) => void, retryConflict = false) {
+  private enqueue(createCommand: CreateCommand, onSettled?: (failed: boolean) => void, retryConflict = false, preview?: TrackPreview | null) {
     const generation = this.generation;
     const queuedAt = performance.now();
     this.queuedCommands++;
+    if (preview) this.pendingPreviews.add(preview);
     this.commands = this.commands.catch(() => {}).then(async () => {
       if (!this.running || generation !== this.generation) return;
       if (!this.registered || !this.snapshot) await this.refresh();
@@ -816,6 +880,7 @@ export class PlaybackSession {
         const startedAt = performance.now();
         if (snapshot === base) recordPlaybackTiming(`command-queue-${command.type}`, queuedAt);
         const session = snapshot.session;
+        if (preview) preview.sentVersion = session.version;
         const ownerEpoch = session.activeDeviceId === this.deviceId ? session.ownerEpoch : undefined;
         const claims = command.type === 'play' && (session.activeDeviceId !== this.deviceId ||
           (session.leaseUntil ?? 0) <= this.serverNow) || command.type === 'transfer' && command.targetDeviceId === this.deviceId;
@@ -836,7 +901,10 @@ export class PlaybackSession {
       this.notice = error ? 'Не удалось применить действие. Попробуйте ещё раз.' : null;
       onSettled?.(Boolean(error));
       this.publish();
-    }).finally(() => { this.queuedCommands--; });
+    }).finally(() => {
+      this.queuedCommands--;
+      if (preview) this.pendingPreviews.delete(preview);
+    });
   }
 
   private acceptSnapshot(snapshot: PlaybackSnapshot, startedAt?: number) {
@@ -845,7 +913,6 @@ export class PlaybackSession {
     const previous = this.snapshot;
     const wasLeased = this.hasLease();
     const fresh = isNewer(snapshot, previous);
-    if (!fresh && startedAt === undefined) return;
     if (fresh) {
       this.snapshot = snapshot;
       // Each receive gives a lower bound on server time. A slower response
@@ -853,6 +920,10 @@ export class PlaybackSession {
       this.serverOffset = Math.max(this.serverOffset, snapshot.serverTime - performance.now());
     }
     const current = this.snapshot!;
+    if (this.registered) this.observePreviousOwner(current);
+    else if (snapshot.ownerPresence) this.earlyOwnerPresence = snapshot.ownerPresence;
+    const presenceVerified = this.acceptOwnerPresence(snapshot.ownerPresence);
+    if (!fresh && startedAt === undefined && !presenceVerified) return;
     const { session } = current;
     const own = session.activeDeviceId === this.deviceId;
     const live = (session.leaseUntil ?? 0) > current.serverTime;
@@ -883,12 +954,21 @@ export class PlaybackSession {
       preview.version = session.version;
       preview.afterRestart = undefined;
     }
-    const confirmedPreview = Boolean(preview && !epochChanged && session.version === preview.version + 1 &&
-      session.trackId === preview.track.id && session.anchorPosition === 0 && own && !session.pendingDeviceId);
+    const acknowledges = (candidate: TrackPreview) => stillActive && !epochChanged &&
+      candidate.sentVersion === session.version - 1 && session.trackId === candidate.track.id && session.anchorPosition === 0;
+    const confirmedPreview = Boolean(preview && acknowledges(preview));
+    const earlierIndex = preview?.earlier.findIndex(acknowledges) ?? -1;
+    if (preview && earlierIndex >= 0) {
+      // The response for B is authoritative, but C is already loading or
+      // audible on this same lease. Rebase C without changing the source.
+      preview.earlier = preview.earlier.slice(earlierIndex + 1);
+      preview.version = session.version;
+    }
+    const discardPreview = Boolean(preview && (session.version !== preview.version || !stillActive || epochChanged));
     if (moved) this.startPosition = session.anchorPosition;
-    if (preview && (session.version !== preview.version || !stillActive || epochChanged)) {
+    if (preview && discardPreview) {
       this.trackPreview = null;
-      if (!moved && stillActive) this.startPosition = preview.previousPosition;
+      if (!moved && stillActive) this.startPosition = this.rollbackPosition(preview);
       if (confirmedPreview) {
         this.startPosition = undefined;
         if (preview.transport) {
@@ -903,13 +983,13 @@ export class PlaybackSession {
       this.endedSession = ownSeek && sameTimeline(this.endedSession, previous.session) ? session : null;
     }
     if (confirmedPreview && preview?.ended) this.endedSession = session;
-    if ((moved && !ownSeek && !confirmedPreview) || session.pendingDeviceId ||
+    if ((moved && !ownSeek && !confirmedPreview && earlierIndex < 0) || session.pendingDeviceId ||
         (wasLeased && (!stillActive || epochChanged))) {
       this.cancelSeeks();
     }
 
     if (handoff) {
-      const position = this.stopAudio(session.trackId) ?? (!moved ? preview?.previousPosition : undefined);
+      const position = this.stopAudio(session.trackId) ?? (!moved && preview ? this.rollbackPosition(preview) : undefined);
       if ((moved && !ownSeek) || unconfirmedSeek) this.ackPosition = undefined;
       else this.ackPosition = position ?? this.ackPosition;
       this.clearLease();
@@ -944,13 +1024,82 @@ export class PlaybackSession {
       this.claimTimer = window.setTimeout(() => this.refreshSoon(), Math.max(250, wait + 100));
     }
 
+    if (this.hasLease()) this.establishedContext = true;
+    if ((fresh || !wasLeased) && this.hasLease() && current.confirmsOwnerPresence &&
+        current.devices.some(device => device.online && device.id !== this.deviceId &&
+          (!wasLeased || !previous?.devices.some(old => old.online && old.id === device.id)))) {
+      this.announceOwnerPresence();
+    }
     if (previous && stillActive && !confirmedPreview && session.trackId !== null &&
         previous.session.trackId !== session.trackId && this.playbackTiming?.trackId !== session.trackId) {
       this.beginPlaybackTiming(session.trackId, 'snapshot-to-playing');
     }
     this.resolveTracks();
-    this.applyAudio(moved && !ownSeek && !confirmedPreview);
+    this.applyAudio((moved && !ownSeek && !confirmedPreview) || (discardPreview && !confirmedPreview));
     this.publish();
+  }
+
+  private announceOwnerPresence() {
+    if (this.presenceTimer) return;
+    const ping = () => {
+      this.presenceTimer = 0;
+      if (!this.hasLease()) return;
+      this.lastPresenceRefresh = performance.now();
+      this.refreshSoon();
+    };
+    const delay = ownerPresenceCooldown - (performance.now() - this.lastPresenceRefresh);
+    // Coalesce a burst of joins without dropping a join during the cooldown.
+    if (delay > 0) this.presenceTimer = window.setTimeout(ping, delay);
+    else ping();
+  }
+
+  private needsFreshContext(snapshot: PlaybackSnapshot | null) {
+    return Boolean(snapshot?.confirmsOwnerPresence && !this.establishedContext);
+  }
+
+  private checkStartupOwner(snapshot: PlaybackSnapshot) {
+    if (this.initialOwnerChecked) return;
+    this.initialOwnerChecked = true;
+    // At cold start, rows left over from an older session aren't live
+    // endpoints until they report new activity after this connection joined.
+    if (snapshot.confirmsOwnerPresence && snapshot.session.trackId !== null) {
+      for (const device of snapshot.devices) this.earlierConnections.set(device.id, device.lastSeenAt);
+    }
+    this.observePreviousOwner(snapshot);
+    this.acceptOwnerPresence(snapshot.ownerPresence ?? this.earlyOwnerPresence);
+    this.earlyOwnerPresence = undefined;
+  }
+
+  private observePreviousOwner(snapshot: PlaybackSnapshot) {
+    const { activeDeviceId, pendingDeviceId } = snapshot.session;
+    if (!this.needsFreshContext(snapshot) || !activeDeviceId || activeDeviceId === this.deviceId ||
+        pendingDeviceId || leaseRemaining(snapshot) <= 0 || this.startupOutput?.deviceId === activeDeviceId) return;
+    this.startupOutput = {
+      deviceId: activeDeviceId,
+      lastSeenAt: snapshot.devices.find(device => device.id === activeDeviceId)?.lastSeenAt ?? 0,
+      startedAt: performance.now(),
+    };
+  }
+
+  private acceptOwnerPresence(presence: PlaybackSnapshot['ownerPresence']) {
+    const session = this.snapshot?.session;
+    if (!presence || !this.startupOutput || this.startupOutput.deviceId !== presence.deviceId ||
+        session?.activeDeviceId !== presence.deviceId || session.pendingDeviceId ||
+        session.ownerEpoch !== presence.ownerEpoch || (session.leaseUntil ?? 0) <= this.serverNow ||
+        !Array.isArray(presence.observedDeviceIds) || !presence.observedDeviceIds.includes(this.deviceId)) return false;
+    this.startupOutput = null;
+    this.establishedContext = true;
+    return true;
+  }
+
+  private needsOwnerConfirmation(snapshot: PlaybackSnapshot | null) {
+    const id = snapshot?.session.activeDeviceId;
+    return Boolean(snapshot?.confirmsOwnerPresence && id && id !== this.deviceId && !snapshot.session.pendingDeviceId &&
+      (snapshot.session.leaseUntil ?? 0) > this.serverNow && this.needsFreshContext(snapshot));
+  }
+
+  private ownerCheckTimedOut() {
+    return this.startupOutput !== null && performance.now() - this.startupOutput.startedAt >= startupOwnerCheckWindow;
   }
 
   private acknowledge({ session }: PlaybackSnapshot) {
@@ -997,7 +1146,7 @@ export class PlaybackSession {
 
   private resolveTracks() {
     const session = this.snapshot?.session;
-    if (!this.running || !session) return;
+    if (!this.running || !session || this.needsFreshContext(this.snapshot)) return;
     const current = session.trackId;
     const relevant = new Set(session.queue);
     if (current !== null) relevant.add(current);
@@ -1077,6 +1226,7 @@ export class PlaybackSession {
       ? this.takePreparedAudio(track) : undefined;
     const engine = this.engine ?? this.createEngine(prepared);
     if (this.engineTrackId !== track.id) {
+      if (this.prepared && !this.prepared.handoff) this.clearPreparedAudio();
       this.engineTrackId = track.id;
       this.needsGesture = false;
       this.engineShouldPlay = playing;
@@ -1129,14 +1279,14 @@ export class PlaybackSession {
         // A known successor can start loading on the current lease even if it
         // was not prebuffered. Reuse the same guarded preview/rollback as Next.
         const next = nextId == null ? undefined : this.tracks.get(nextId);
-        const nextPreview = !preview && next ? this.previewTrack(next) : null;
+        const nextPreview = !preview && next ? this.previewTrack(next, undefined, ended.queue) : null;
         this.send(({ session }) => this.hasLease() &&
           (preview ? this.endedSession !== null && sameTimeline(this.endedSession, session) && session.trackId === trackId
             : sameTimeline(ended, session) || (seekId !== undefined && session.timelineRevision === seekId))
           ? { type: 'ended', trackId } : null, (failed) => {
           if (failed || this.snapshot?.session.trackId !== nextId) this.cancelPlaybackTiming(timing);
-          this.finishPreview(nextPreview);
-        }, true);
+          this.finishPreview(nextPreview, failed);
+        }, true, nextPreview);
       },
       onPlaybackBlocked: () => {
         if (this.engine !== engine) return;
@@ -1183,9 +1333,10 @@ export class PlaybackSession {
   private publish() {
     const snapshot = this.snapshot;
     const session = snapshot?.session;
-    const trackId = this.trackPreview?.track.id ?? session?.trackId;
+    const coldStart = !snapshot || this.needsFreshContext(snapshot);
+    const trackId = coldStart ? null : this.trackPreview?.track.id ?? session?.trackId;
     const currentTrack = trackId == null ? null : this.tracks.get(trackId) ?? null;
-    const resolvedQueue = (session?.queue ?? []).flatMap((id) => {
+    const resolvedQueue = (coldStart ? [] : session?.queue ?? []).flatMap((id) => {
       const track = this.tracks.get(id);
       return track ? [track] : [];
     });
@@ -1193,21 +1344,29 @@ export class PlaybackSession {
     const queue = previousQueue.length === resolvedQueue.length && previousQueue.every((track, index) => track === resolvedQueue[index])
       ? previousQueue : resolvedQueue;
     const local = this.hasLease();
-    const duration = (local ? this.engineDuration : 0) ||
+    const duration = coldStart ? 0 : (local ? this.engineDuration : 0) ||
       (this.trackPreview ? currentTrack?.duration : session?.duration ?? currentTrack?.duration) || 0;
-    const remotePlaying = snapshot && !this.pauseOnRestore && this.isPlaying(snapshot);
-    const devices = snapshot ? snapshot.devices.filter((device) => device.online) : initialPlaybackView.devices;
+    const needsConfirmation = this.needsOwnerConfirmation(snapshot);
+    const outputConfirmation = needsConfirmation ? this.ownerCheckTimedOut() ? 'unconfirmed' : 'checking' : null;
+    const remotePlaying = snapshot && !needsConfirmation && !this.pauseOnRestore && this.isPlaying(snapshot);
+    const startup = this.startupOutput;
+    const devices = snapshot && (this.registered || !snapshot.confirmsOwnerPresence) ? snapshot.devices.filter(device =>
+      device.online && (device.id === this.deviceId || (!coldStart || !this.earlierConnections.has(device.id) ||
+        device.lastSeenAt > this.earlierConnections.get(device.id)!) &&
+        (device.id !== startup?.deviceId || (session?.activeDeviceId !== device.id && device.lastSeenAt > startup.lastSeenAt))))
+      : initialPlaybackView.devices;
     const status = currentTrack ? local && this.engine ? this.engineStatus : remotePlaying ? 'playing' : 'paused' : 'idle';
     const pendingPlayTrackId = this.pendingPlay?.trackId ?? null;
 
     const next: PlaybackView = {
       currentTrack, queue, queueIndex: queue.findIndex((track) => track.id === trackId),
       status,
-      duration, shuffle: session?.shuffle ?? false, repeat: session?.repeat ?? 'none',
+      duration, shuffle: coldStart ? false : session?.shuffle ?? false, repeat: coldStart ? 'none' : session?.repeat ?? 'none',
       mode: local ? 'active' : 'remote', connection: this.connection,
       devices: sameDevices(this.view.devices, devices) ? this.view.devices : devices,
-      activeDeviceId: local || (session?.leaseUntil ?? 0) > this.serverNow ? session?.activeDeviceId ?? null : null,
-      pendingDeviceId: session?.pendingDeviceId ?? null,
+      activeDeviceId: !coldStart && (local || (session?.leaseUntil ?? 0) > this.serverNow) ? session?.activeDeviceId ?? null : null,
+      pendingDeviceId: !coldStart || session?.pendingDeviceId === this.deviceId ? session?.pendingDeviceId ?? null : null,
+      outputConfirmation, coldStart,
       pendingPlayTrackId: trackId === pendingPlayTrackId && (status === 'playing' || this.needsGesture) ? null : pendingPlayTrackId,
       needsGesture: this.needsGesture,
       notice: this.notice,
@@ -1223,7 +1382,8 @@ export class PlaybackSession {
     const { duration } = this.view;
     const seek = this.pendingSeek;
     const position = this.hasLease() && this.engine && this.engineDuration
-      ? this.engine.currentTime : seek?.position ?? this.position();
+      ? this.engine.currentTime : seek?.position ??
+        (this.view.outputConfirmation ? this.snapshot?.session.position ?? 0 : this.position());
     this.progress.set(duration ? Math.min(1, Math.max(0, position / duration)) : 0);
   }
 }

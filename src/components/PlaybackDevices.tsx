@@ -6,6 +6,8 @@ type Language = 'en' | 'ru';
 
 const copy = {
   en: {
+    checkingOwner: 'Checking which device is playing…',
+    unconfirmedOwner: 'The other audio output has not confirmed playback.',
     devices: 'Playback devices',
     close: 'Close device list',
     here: 'This tab',
@@ -24,6 +26,8 @@ const copy = {
     dismiss: 'Dismiss playback message',
   },
   ru: {
+    checkingOwner: 'Проверяем, где играет звук…',
+    unconfirmedOwner: 'Другое устройство не подтвердило воспроизведение.',
     devices: 'Устройства воспроизведения',
     close: 'Закрыть список устройств',
     here: 'Эта вкладка',
@@ -57,7 +61,8 @@ export function PlaybackDevices({ language }: { language: Language }) {
       ? labels.connecting
       : player.connection !== 'online'
         ? labels.disconnected
-        : output?.name;
+        : player.outputConfirmation === 'unconfirmed' ? labels.unconfirmedOwner
+          : player.outputConfirmation ? labels.checkingOwner : output?.name;
 
   return (
     <>
@@ -99,7 +104,7 @@ export function PlaybackDevices({ language }: { language: Language }) {
                     type="button"
                     aria-label={`${labels.select} ${device.name}${here ? ` (${labels.here})` : ''}`}
                     aria-pressed={active}
-                    disabled={active || Boolean(player.pendingDeviceId) || player.connection !== 'online'}
+                    disabled={active || player.coldStart || Boolean(player.pendingDeviceId) || player.connection !== 'online'}
                     className="flex min-w-0 flex-1 items-center gap-3 rounded-xl border border-[var(--border)] bg-bg p-3 text-left enabled:hover:border-muted disabled:cursor-default"
                     onClick={() => player.takeOver(device.id)}
                   >
@@ -143,7 +148,9 @@ export function PlaybackSessionNotice({ language }: { language: Language }) {
       ? player.mode === 'active' && player.status === 'playing' ? labels.recoveringAudio : labels.disconnected
       : awaitingOwnOutput
         ? labels.waitingForOutput
-        : player.needsGesture ? labels.gesture : playbackError ? labels.playbackError : null);
+        : player.outputConfirmation === 'unconfirmed' ? labels.unconfirmedOwner
+          : player.outputConfirmation ? labels.checkingOwner
+            : player.needsGesture ? labels.gesture : playbackError ? labels.playbackError : null);
   if (!text) return null;
 
   return (

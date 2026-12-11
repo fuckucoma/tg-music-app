@@ -24,7 +24,7 @@ export default function MobileLayout({ auth, favorites, library, search, hapticT
   const retry = favoriteTab ? favorites.reloadFavorites : query ? search.retry : library.reload;
   const current = player.currentTrack;
   const remoteAudio = player.mode === 'remote' && Boolean(player.activeDeviceId);
-  const outputName = remoteAudio
+  const outputName = remoteAudio && player.status === 'playing' && !player.outputConfirmation
     ? player.devices.find((device) => device.id === player.activeDeviceId)?.name
     : undefined;
 

@@ -187,13 +187,17 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
     queue: [], queueIndex: -1, playing: false, shuffle: false, repeat: 'none',
   };
   let reachable = true;
+  let expiredOwner = false;
+  let expiredLeaseUntil = 0;
   let eventsAvailable = true;
+  let witnessAvailable = true;
   let eventConnections = 0;
   let projectedExtra = 0;
   let lastServerTime = 0;
   const status = () => {
     const serverTime = lastServerTime = Math.max(Date.now(), lastServerTime + 1);
-    const snapshot = { ...session, leaseUntil: session.activeDeviceId && serverTime + 30_000 };
+    const snapshot = { ...session, leaseUntil: session.activeDeviceId && (expiredOwner ? expiredLeaseUntil : serverTime + 30_000) };
+    if (expiredOwner) snapshot.playing = false;
     if (legacy) {
       delete snapshot.timelineRevision;
       delete snapshot.ownerEpoch;
@@ -206,7 +210,7 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
         : snapshot.queue[snapshot.queueIndex + 1] ?? null;
     }
     if (snapshot.playing && !snapshot.pendingDeviceId) snapshot.position += projectedExtra;
-    return { serverTime, session: snapshot, devices: [...devices.values()] };
+    return { serverTime, session: snapshot, devices: [...devices.values()], ...(!legacy && { confirmsOwnerPresence: true }) };
   };
   const emit = (snapshot = status()) => {
     for (const stream of streams) stream.enqueue(text.encode(`event: session\ndata: ${JSON.stringify(snapshot)}\n\n`));
@@ -237,7 +241,7 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
     if (url.pathname === '/playback/devices') {
       assert.equal(body.supportsOwnerEpoch, true);
       if (detachedIds.has(body.deviceId)) return Response.json({}, { status: 410 });
-      devices.set(body.deviceId, { id: body.deviceId, name: body.name, online: true, platform: body.platform });
+      devices.set(body.deviceId, { id: body.deviceId, name: body.name, online: true, platform: body.platform, lastSeenAt: Date.now() });
       emit();
     } else if (url.pathname === '/playback/detach') {
       assert.equal(parameters.keepalive, true, 'detach on close is best-effort keepalive');
@@ -253,20 +257,32 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
         session.playing = false;
         session.version++;
       }
+      if (![...devices.values()].some(device => device.online) && (!session.activeDeviceId || expiredOwner)) {
+        Object.assign(session, { trackId: null, queue: [], queueIndex: -1, position: 0, shuffle: false, repeat: 'none' });
+      }
       emit();
     } else if (url.pathname === '/playback/command') {
       const { command, deviceId } = body;
       if (body.expectedVersion !== session.version || (!legacy && deviceId === session.activeDeviceId &&
           body.ownerEpoch !== session.ownerEpoch)) return Response.json({ snapshot: status() }, { status: 409 });
       if (command.type === 'play') {
-        if (session.trackId !== (command.trackId ?? session.trackId)) {
+        if (command.freshStart && session.activeDeviceId && session.activeDeviceId !== deviceId && !expiredOwner) {
+          return Response.json({ snapshot: status() }, { status: 409 });
+        }
+        if (command.freshStart) {
+          assert.ok(command.trackId && command.queue?.includes(command.trackId), 'a cold start has explicit new selection');
+          session.shuffle = false;
+          session.repeat = 'none';
+        }
+        if (command.freshStart || session.trackId !== (command.trackId ?? session.trackId)) {
           session.position = 0;
           session.positionAt = Date.now();
           session.timelineRevision = crypto.randomUUID();
         }
-        if (session.activeDeviceId === null) {
+        if (session.activeDeviceId === null || expiredOwner) {
           session.activeDeviceId = deviceId;
           session.ownerEpoch = crypto.randomUUID();
+          expiredOwner = false;
         }
         session.trackId = command.trackId ?? session.trackId;
         session.queue = command.queue ?? session.queue;
@@ -329,6 +345,11 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
       });
     }
     const snapshot = status();
+    if (!legacy && witnessAvailable && url.pathname === '/playback/heartbeat' && !session.pendingDeviceId &&
+        body.deviceId === session.activeDeviceId && body.ownerEpoch === session.ownerEpoch && body.observedDeviceIds?.length) {
+      snapshot.ownerPresence = { deviceId: body.deviceId, ownerEpoch: body.ownerEpoch, observedDeviceIds: body.observedDeviceIds };
+      emit(snapshot);
+    }
     if (delayResponse) {
       const rejected = await delayResponse(url.pathname, body, parameters.signal);
       if (rejected) return rejected;
@@ -348,6 +369,14 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
       streams.clear();
     },
     setEventsAvailable: (value) => { eventsAvailable = value; },
+    setWitnessAvailable: (value) => { witnessAvailable = value; },
+    expireOwner() {
+      // Time passes while the persisted deadline stays unchanged.
+      expiredLeaseUntil = lastServerTime + 30_000;
+      lastServerTime = expiredLeaseUntil;
+      expiredOwner = true;
+      emit();
+    },
     get waitingHandoffs() { return handoffWaiters.size; },
     setProjectedExtra: (value) => { projectedExtra = value; },
     setReachable: (value) => { reachable = value; },
@@ -399,7 +428,7 @@ test('a close before registration replies still prevents a late ghost connection
   assert.equal(audible.size, 0);
 });
 
-test('real page close stops first and a reloaded page has the saved queue and position without autoplay', async (t) => {
+test('closing the last page ends playback; reloading starts empty and needs explicit Play', async (t) => {
   const { host, audible, makePlayer } = browser(t);
   const api = server(t, audible);
   const second = { ...track, id: 17, streamUrl: fixtureUrl + '/audio/17' };
@@ -418,16 +447,21 @@ test('real page close stops first and a reloaded page has the saved queue and po
   assert.equal(api.detaches[0].position, 37);
   assert.equal(api.session.activeDeviceId, null);
 
+  assert.equal(api.session.trackId, null, 'the last connection releases the old context');
+  assert.deepEqual(api.session.queue, []);
   const reloaded = makePlayer('after-reload', tracks);
-  await eventually(() => reloaded.getView().currentTrack?.id === track.id && reloaded.getView().devices.length === 1, 'reloaded received session');
-  assert.deepEqual(reloaded.getView().queue.map(item => item.id), [track.id, second.id]);
-  assert.equal(reloaded.getView().status, 'paused');
-  assert.equal(reloaded.progress.get(), 37 / 120);
+  await eventually(() => reloaded.getView().devices.length === 1, 'reloaded registered as the only connection');
+  assert.equal(reloaded.getView().currentTrack, null);
+  assert.deepEqual(reloaded.getView().queue, []);
+  assert.equal(reloaded.getView().status, 'idle');
+  assert.equal(reloaded.progress.get(), 0);
   assert.equal(audible.size, 0);
-  reloaded.play(track);
-  await eventually(() => audible.size === 1 && api.session.activeDeviceId === 'after-reload', 'manual resume at saved position');
+  reloaded.play(second);
+  await eventually(() => audible.size === 1 && api.session.activeDeviceId === 'after-reload', 'manual Play creates a new output');
   assert.notEqual(api.session.ownerEpoch, epoch);
-  assert.ok(Math.abs([...audible][0].currentTime - 37) < .1);
+  assert.equal(api.commands.at(-1).freshStart, true);
+  assert.deepEqual(api.session.queue, [second.id], 'the earlier queue was not copied');
+  assert.equal([...audible][0].currentTime, 0);
 });
 
 test('background and BFCache do not detach; a suspended output restores on pause', async (t) => {
@@ -496,6 +530,116 @@ test('an old heartbeat reply cannot authorize playback under a new owner epoch',
   assert.equal(audible.size, 0, 'response to an old epoch cannot confirm the new lease');
   releaseFresh();
   await eventually(() => audible.size === 1 && desktop.getView().mode === 'active', 'fresh confirmation allows audio');
+});
+
+test('abrupt reopen stays empty despite a stale owner; the first valid Play chooses a fresh queue', async (t) => {
+  const { audible, makePlayer } = browser(t);
+  const api = server(t, audible);
+  const old = makePlayer('old-webview');
+  old.play(track);
+  await eventually(() => audible.size === 1 && api.session.playing, 'old page was playing');
+  const epoch = api.session.ownerEpoch;
+  old.dispose(false); // abrupt exit; keepalive detach was not delivered
+  assert.equal(audible.size, 0);
+  const next = { ...track, id: 18, streamUrl: fixtureUrl + '/audio/18' };
+  const reopened = makePlayer('new-webview', [track, next]);
+  await eventually(() => reopened.getView().devices.some(device => device.id === 'new-webview'), 'registered');
+  assert.equal(reopened.getView().currentTrack, null, 'the old stored track is not restored');
+  assert.deepEqual(reopened.getView().queue, []);
+  assert.equal(reopened.getView().status, 'idle', 'do not present an unconfirmed owner as playing');
+  assert.equal(reopened.getView().outputConfirmation, 'checking');
+  assert.deepEqual(reopened.getView().devices.map(item => item.id), ['new-webview']);
+  const delayed = api.status();
+  api.emit({ ...delayed, ownerPresence: {
+    deviceId: 'old-webview', ownerEpoch: epoch, observedDeviceIds: ['some-prior-page'],
+  } });
+  await setImmediate();
+  assert.equal(reopened.getView().outputConfirmation, 'checking', 'a pre-join renewal could not see this page id');
+  api.emit({ ...api.status(), ownerPresence: {
+    deviceId: 'old-webview', ownerEpoch: crypto.randomUUID(), observedDeviceIds: ['new-webview'],
+  } });
+  await setImmediate();
+  assert.equal(reopened.getView().outputConfirmation, 'checking', 'the old epoch cannot confirm another permit');
+  assert.equal(api.session.activeDeviceId, 'old-webview', 'UI does not prematurely revoke the real lease');
+  assert.equal(reopened.getView().activeDeviceId, null);
+  assert.equal(audible.size, 0, 'no autoplay');
+  reopened.play(next);
+  await eventually(() => reopened.getView().notice, 'still live permit prevents a cold Play');
+  assert.equal(api.session.activeDeviceId, 'old-webview');
+  assert.equal(reopened.getView().currentTrack, null);
+  api.expireOwner();
+  await eventually(() => reopened.getView().outputConfirmation === null, 'old lease expired');
+  reopened.play(next);
+  await eventually(() => audible.size === 1 && api.session.activeDeviceId === 'new-webview', 'explicit Play after expiry');
+  assert.deepEqual(api.session.queue, [next.id]);
+  assert.equal(api.session.position, 0);
+});
+
+test('genuinely playing desktop confirms itself promptly to a new phone controller', async (t) => {
+  const { audible, makePlayer } = browser(t);
+  let deliverWitness;
+  const api = server(t, audible, (path, signal, body) => {
+    if (path === '/playback/heartbeat' && body.observedDeviceIds?.includes('phone')) return new Promise(resolve => {
+      deliverWitness = resolve;
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+  });
+  const desktop = makePlayer('desktop');
+  desktop.play(track);
+  await eventually(() => audible.size === 1 && api.session.playing, 'desktop playing');
+  const phone = makePlayer('phone');
+  await eventually(() => deliverWitness && phone.getView().outputConfirmation === 'checking', 'join triggers a fresh owner heartbeat');
+  assert.equal(phone.getView().currentTrack, null, 'checkpoint stays hidden during initial verification');
+  assert.equal(audible.size, 1, 'verification never interrupts the desktop');
+  deliverWitness();
+  await eventually(() => phone.getView().status === 'playing' && phone.getView().outputConfirmation === null,
+    'same-epoch witness confirms this connection');
+  assert.equal(phone.getView().activeDeviceId, 'desktop');
+  assert.ok(phone.getView().devices.some(device => device.id === 'desktop'));
+  phone.play(track);
+  await eventually(() => !api.session.playing && audible.size === 0, 'confirmed phone control still pauses the PC');
+});
+
+test('mixed versions fall back to a bounded unknown state and Play never steals the lease', async (t) => {
+  const { audible, makePlayer } = browser(t);
+  const realNow = performance.now.bind(performance);
+  let elapsed = 0;
+  setGlobal(t, 'performance', { now: () => realNow() + elapsed });
+  const api = server(t, audible);
+  // A backend upgrade can precede refreshing the old page UI which owns the output.
+  api.setWitnessAvailable(false);
+  const desktop = makePlayer('legacy-owner');
+  desktop.play(track);
+  await eventually(() => audible.size === 1, 'legacy owner plays');
+  const phone = makePlayer('new-phone');
+  await eventually(() => phone.getView().outputConfirmation === 'checking', 'new phone cannot yet verify output');
+  elapsed = 6_200;
+  await eventually(() => phone.getView().outputConfirmation === 'unconfirmed', 'checking ends in an explicit unknown state');
+  assert.equal(phone.getView().activeDeviceId, null, 'do not display an unseen owner as active');
+  assert.equal(phone.getView().currentTrack, null);
+  phone.play(track);
+  await eventually(() => phone.getView().notice, 'fresh Play was explicitly attempted');
+  assert.equal(api.commands.at(-1).type, 'play', 'opted to start fresh, not to pause an unseen owner');
+  assert.equal(api.commands.at(-1).freshStart, true);
+  assert.equal(api.session.activeDeviceId, 'legacy-owner', 'no implicit handoff');
+  assert.equal(audible.size, 1);
+});
+
+test('cold Play of the same archived track ignores the old position, queue and playback flags', async (t) => {
+  const { audible, makePlayer } = browser(t);
+  const api = server(t, audible);
+  Object.assign(api.session, { trackId: track.id, queue: [track.id, 99], queueIndex: 0, position: 48, shuffle: true, repeat: 'one' });
+  const desktop = makePlayer('desktop');
+  await eventually(() => desktop.getView().devices.length === 1, 'registration');
+  assert.equal(desktop.getView().currentTrack, null);
+  assert.deepEqual(desktop.getView().queue, []);
+  desktop.play(track);
+  await eventually(() => audible.size === 1 && desktop.getView().status === 'playing', 'explicit first Play');
+  assert.equal(api.commands.at(-1).freshStart, true);
+  assert.deepEqual(api.session.queue, [track.id]);
+  assert.equal(api.session.position, 0);
+  assert.equal(api.session.shuffle, false);
+  assert.equal(api.session.repeat, 'none');
 });
 
 test('current-track lookup does not wait behind the queue or a superseded selection', async (t) => {
@@ -678,6 +822,99 @@ test('a mature playback stream reconnects quickly after a clean planned EOF', as
   elapsed = 60_000;
   api.closeEvents();
   await eventually(() => api.eventConnections === 2 && api.activeStreams === 1, 'normal rotation does not back off', 650);
+});
+
+test('rapid Play B then Next starts C on the owner while B is still in flight', async (t) => {
+  const { audible, loadCalls, makePlayer } = browser(t);
+  const b = { ...track, id: 21, streamUrl: fixtureUrl + '/audio/21' };
+  const c = { ...track, id: 22, streamUrl: fixtureUrl + '/audio/22' };
+  const queue = [track, b, c];
+  let deliverB, finishB;
+  const hold = (signal, assign) => new Promise(resolve => {
+    assign(resolve);
+    signal.addEventListener('abort', () => resolve(), { once: true });
+  });
+  const api = server(t, audible, (_path, signal, body) => {
+    if (body.command?.trackId === b.id) return hold(signal, resolve => { deliverB = resolve; });
+  }, (_path, body, signal) => {
+    if (body.command?.trackId === b.id) return hold(signal, resolve => { finishB = resolve; });
+  });
+  const desktop = makePlayer('desktop', queue);
+  desktop.play(track, queue);
+  await eventually(() => desktop.getView().status === 'playing', 'A started');
+  await setImmediate();
+  desktop.play(b, queue);
+  await eventually(() => deliverB && [...audible][0]?.src === b.streamUrl, 'B is playing with HTTP held');
+  desktop.playNext();
+  assert.equal([...audible][0]?.src, c.streamUrl, 'C loads on tap, not after the earlier request');
+  assert.equal(api.session.trackId, track.id, 'ordering on the server is still unchanged');
+  const [audio] = audible;
+  audio.time = 1.5;
+  deliverB();
+  await eventually(() => finishB && api.session.trackId === b.id, 'B broadcast before its HTTP response');
+  await setImmediate();
+  assert.equal(desktop.getView().currentTrack?.id, c.id, 'an earlier committed result does not interrupt C');
+  assert.equal(audio.currentTime, 1.5);
+  desktop.seek(.25);
+  assert.equal(audio.currentTime, 30, 'scrubbing the speculative C is also local');
+  finishB();
+  await eventually(() => api.session.trackId === c.id && api.session.position === 30, 'server confirmed C and its seek in order');
+  assert.deepEqual(api.commands.map(command => command.type), ['play', 'play', 'next', 'seek']);
+  assert.equal(audio.currentTime, 30, 'C confirmation does not rewind the audio');
+  assert.equal(loadCalls.filter(url => url === c.streamUrl).length, 1);
+});
+
+test('direct third selection does not wait behind a response already committed over SSE', async (t) => {
+  const { audible, makePlayer } = browser(t);
+  const b = { ...track, id: 23, streamUrl: fixtureUrl + '/audio/23' };
+  const c = { ...track, id: 24, streamUrl: fixtureUrl + '/audio/24' };
+  const queue = [track, b, c];
+  let finishB;
+  const api = server(t, audible, undefined, (_path, body, signal) => {
+    if (body.command?.trackId === b.id) return new Promise(resolve => {
+      finishB = resolve;
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+  });
+  const desktop = makePlayer('desktop', queue);
+  desktop.play(track, queue);
+  await eventually(() => desktop.getView().status === 'playing', 'A started');
+  await setImmediate();
+  desktop.play(b, queue);
+  await eventually(() => finishB && api.session.trackId === b.id, 'B accepted but HTTP pending');
+  await setImmediate();
+  desktop.play(c, queue);
+  assert.equal([...audible][0]?.src, c.streamUrl);
+  assert.equal(api.session.trackId, b.id);
+  finishB();
+  await eventually(() => api.session.trackId === c.id && [...audible][0]?.src === c.streamUrl, 'C confirmed');
+});
+
+test('failed ancestor selection drops the speculative Next and follows the authoritative queue', async (t) => {
+  const { audible, makePlayer } = browser(t);
+  const b = { ...track, id: 25, streamUrl: fixtureUrl + '/audio/25' };
+  const c = { ...track, id: 26, streamUrl: fixtureUrl + '/audio/26' };
+  const queue = [track, b, c];
+  let rejectB;
+  const api = server(t, audible, (_path, signal, body) => {
+    if (body.command?.trackId === b.id) return new Promise(resolve => {
+      rejectB = () => resolve(Response.json({}, { status: 503 }));
+      signal.addEventListener('abort', rejectB, { once: true });
+    });
+  });
+  const desktop = makePlayer('desktop', queue);
+  desktop.play(track, queue);
+  await eventually(() => desktop.getView().status === 'playing', 'A started');
+  await setImmediate();
+  desktop.play(b, queue);
+  await eventually(() => rejectB, 'B request waiting');
+  desktop.playNext();
+  assert.equal([...audible][0]?.src, c.streamUrl, 'local C is speculative');
+  rejectB();
+  await eventually(() => api.session.trackId === b.id && [...audible][0]?.src === b.streamUrl,
+    'server Next applies once from confirmed A, not from rejected B');
+  assert.equal(audible.size, 1);
+  assert.equal(desktop.getView().currentTrack?.id, b.id);
 });
 
 test('natural Next starts loading and playing a known but uncached track without waiting for the server', async (t) => {

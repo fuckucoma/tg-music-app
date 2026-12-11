@@ -25,6 +25,8 @@ export interface PlaybackReport {
 
 export interface PlaybackSnapshot {
   serverTime: number;
+  confirmsOwnerPresence?: boolean;
+  ownerPresence?: { deviceId: string; ownerEpoch: string; observedDeviceIds: string[] };
   session: {
     version: number;
     timelineRevision?: string | null;
@@ -50,7 +52,7 @@ export interface PlaybackSnapshot {
 }
 
 export type PlaybackCommand =
-  | { type: 'play'; trackId?: number; queue?: number[]; position?: number }
+  | { type: 'play'; trackId?: number; queue?: number[]; position?: number; freshStart?: boolean }
   | { type: 'pause' | 'release'; position?: number }
   | { type: 'seek'; position: number; seekId?: string }
   | { type: 'next' }
@@ -92,7 +94,9 @@ export function playbackApi(token: string, credentials: DeviceCredentials) {
   return {
     register: (name: string, platform: DevicePlatform, signal: AbortSignal) =>
       post('/devices', { name, platform, supportsOwnerEpoch: true }, signal),
-    heartbeat: (signal: AbortSignal, options: { report?: PlaybackReport; waitForHandoff?: boolean; ownerEpoch?: string | null } = {}) =>
+    heartbeat: (signal: AbortSignal, options: {
+      report?: PlaybackReport; waitForHandoff?: boolean; ownerEpoch?: string | null; observedDeviceIds?: string[];
+    } = {}) =>
       post('/heartbeat', options, signal),
     command: (expectedVersion: number, command: PlaybackCommand, options: {
       signal?: AbortSignal; keepalive?: boolean; ownerEpoch?: string | null;

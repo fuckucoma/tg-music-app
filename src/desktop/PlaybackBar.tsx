@@ -16,7 +16,7 @@ export function PlaybackBar({ player, onQueue, queueOpen, onStart, canStart }: P
   const previousVolume = useRef(player.volume > 0 ? player.volume : 1);
   const hasTrack = !!player.currentTrack;
   const remoteAudio = player.mode === 'remote' && Boolean(player.activeDeviceId);
-  const outputName = remoteAudio
+  const outputName = remoteAudio && player.status === 'playing' && !player.outputConfirmation
     ? player.devices.find((device) => device.id === player.activeDeviceId)?.name
     : undefined;
   const progress = usePlayerProgress();
