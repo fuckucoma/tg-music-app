@@ -2,7 +2,7 @@ import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } 
 import type { DeviceCredentials, DevicePlatform } from '../../services/playback';
 import type { PlayerStatus, Track } from '../../types/track';
 import { AudioEngine } from './AudioEngine';
-import { claimPlaybackIdentity } from './deviceIdentity';
+import { createPlaybackIdentity } from './deviceIdentity';
 import { createPlaybackProgress } from './PlaybackProgress';
 import { initialPlaybackView, PlaybackSession } from './PlaybackSession';
 import {
@@ -169,29 +169,11 @@ export function usePlayerController({
       setIdentity(null);
       return;
     }
-    const controller = new AbortController();
-    let release: (() => void) | undefined;
-    void claimPlaybackIdentity(userId, controller.signal).then((value) => {
-      if (!value) return;
-      if (controller.signal.aborted) {
-        value.release();
-        return;
-      }
-      release = value.release;
-      setIdentity({ userId, credentials: value.credentials });
-    });
-    const close = (event: PageTransitionEvent) => {
-      if (event.persisted) return;
-      sessionRef.current?.dispose(false);
-      release?.();
-      controller.abort();
-    };
-    window.addEventListener('pagehide', close);
+    const credentials = createPlaybackIdentity();
+    setIdentity({ userId, credentials });
     return () => {
-      controller.abort();
-      sessionRef.current?.dispose();
-      release?.();
-      window.removeEventListener('pagehide', close);
+      const current = sessionRef.current;
+      if (current?.deviceId === credentials.deviceId) current.dispose();
     };
   }, [userId]);
 
@@ -224,7 +206,6 @@ export function usePlayerController({
     takeOver: noop,
     clearNotice: noop,
     retryPlayback: noop,
-    removeDevice: noop,
   };
 
   return {
@@ -242,7 +223,6 @@ export function usePlayerController({
     takeOver: synced?.takeOver ?? noop,
     clearNotice: synced?.clearNotice ?? noop,
     retryPlayback: synced?.retryPlayback ?? noop,
-    removeDevice: synced?.removeDevice ?? noop,
   };
 }
 

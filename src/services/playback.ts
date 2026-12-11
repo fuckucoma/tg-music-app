@@ -28,6 +28,7 @@ export interface PlaybackSnapshot {
   session: {
     version: number;
     timelineRevision?: string | null;
+    ownerEpoch?: string | null;
     activeDeviceId: string | null;
     pendingDeviceId: string | null;
     leaseUntil: number | null;
@@ -89,17 +90,17 @@ export function playbackApi(token: string, credentials: DeviceCredentials) {
   }
 
   return {
-    register: (name: string, platform: DevicePlatform, signal: AbortSignal) => post('/devices', { name, platform }, signal),
-    heartbeat: (signal: AbortSignal, report?: PlaybackReport, waitForHandoff?: boolean) =>
-      post('/heartbeat', { report, waitForHandoff }, signal),
-    command: (expectedVersion: number, command: PlaybackCommand, signal?: AbortSignal, keepalive?: boolean) =>
-      post('/command', { expectedVersion, command }, signal, keepalive),
-    acknowledge: (expectedVersion: number, position: number | undefined, signal: AbortSignal) =>
-      post('/ack', { expectedVersion, position }, signal),
-    removeDevice: async (deviceId: string, signal: AbortSignal) => {
-      const result = await fetchPlayback(`/devices/${encodeURIComponent(deviceId)}`, token, { method: 'DELETE', signal });
-      return result.json() as Promise<PlaybackSnapshot>;
-    },
+    register: (name: string, platform: DevicePlatform, signal: AbortSignal) =>
+      post('/devices', { name, platform, supportsOwnerEpoch: true }, signal),
+    heartbeat: (signal: AbortSignal, options: { report?: PlaybackReport; waitForHandoff?: boolean; ownerEpoch?: string | null } = {}) =>
+      post('/heartbeat', options, signal),
+    command: (expectedVersion: number, command: PlaybackCommand, options: {
+      signal?: AbortSignal; keepalive?: boolean; ownerEpoch?: string | null;
+    } = {}) => post('/command', { expectedVersion, command, ownerEpoch: options.ownerEpoch }, options.signal, options.keepalive),
+    acknowledge: (expectedVersion: number, position: number | undefined, signal: AbortSignal, ownerEpoch?: string | null) =>
+      post('/ack', { expectedVersion, position, ownerEpoch }, signal),
+    detach: (expectedVersion: number | undefined, position: number | undefined, ownerEpoch?: string | null) =>
+      post('/detach', { expectedVersion, position, ownerEpoch }, undefined, true),
     session: async (signal: AbortSignal) => {
       const result = await fetchPlayback('/session', token, { signal });
       return result.json() as Promise<PlaybackSnapshot>;

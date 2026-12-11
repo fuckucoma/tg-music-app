@@ -26,6 +26,10 @@ In the website profile, generate a Telegram link code, then enter and confirm it
 
 Start a track on the website, then open the Mini App on the linked account to control it. Open the device picker from the desktop player or the mobile header to move audio to another connected device. Tap **Continue playback here** if the receiving browser or Telegram requires interaction to start audio. Guests can play music locally.
 
+Each live page has its own playback connection. The picker only lists connected pages; hiding a tab does not disconnect it. A real close or reload attempts to save the outgoing player's position and pause the shared session. A reopened page starts paused; press Play to continue. If closing could not reach the API, the former player's lease must expire before another page can take over.
+
+Deploy the updated playback API and its pending Prisma migration before deploying this frontend.
+
 ## Project structure
 
 - `src/app` starts the app and owns the shared player provider.

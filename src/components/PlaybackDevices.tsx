@@ -10,7 +10,6 @@ const copy = {
     close: 'Close device list',
     here: 'This tab',
     active: 'Audio output',
-    offline: 'Offline',
     switching: 'Switching audio output…',
     connecting: 'Connecting to your music session…',
     disconnected: 'Connection lost. Reconnecting…',
@@ -22,7 +21,6 @@ const copy = {
     gesture: 'Tap to allow playback on this device.',
     playbackError: 'This track could not play on this device.',
     retry: 'Try again',
-    remove: 'Remove',
     dismiss: 'Dismiss playback message',
   },
   ru: {
@@ -30,7 +28,6 @@ const copy = {
     close: 'Закрыть список устройств',
     here: 'Эта вкладка',
     active: 'Вывод звука',
-    offline: 'Не в сети',
     switching: 'Переключаем устройство…',
     connecting: 'Подключаем музыкальную сессию…',
     disconnected: 'Связь потеряна. Переподключаемся…',
@@ -42,7 +39,6 @@ const copy = {
     gesture: 'Нажмите, чтобы разрешить воспроизведение на этом устройстве.',
     playbackError: 'Не удалось воспроизвести трек на этом устройстве.',
     retry: 'Повторить',
-    remove: 'Удалить',
     dismiss: 'Скрыть сообщение плеера',
   },
 };
@@ -97,35 +93,26 @@ export function PlaybackDevices({ language }: { language: Language }) {
             {player.devices.map((device) => {
               const here = device.id === player.deviceId;
               const active = device.id === player.activeDeviceId;
-              const pendingOnLiveOutput = Boolean(player.activeDeviceId && device.id === player.pendingDeviceId);
-              const canRemove = !here && !active && !device.online && !pendingOnLiveOutput;
               return (
                 <li key={device.id} className="flex items-center gap-2">
                   <button
                     type="button"
                     aria-label={`${labels.select} ${device.name}${here ? ` (${labels.here})` : ''}`}
                     aria-pressed={active}
-                    disabled={active || !device.online || Boolean(player.pendingDeviceId) || player.connection !== 'online'}
+                    disabled={active || Boolean(player.pendingDeviceId) || player.connection !== 'online'}
                     className="flex min-w-0 flex-1 items-center gap-3 rounded-xl border border-[var(--border)] bg-bg p-3 text-left enabled:hover:border-muted disabled:cursor-default"
                     onClick={() => player.takeOver(device.id)}
                   >
                     <Icon name={active ? 'volume' : 'devices'} size={18} />
                     <span className="min-w-0">
                       <strong className="block truncate text-sm font-medium">{device.name}</strong>
-                      {(here || active || !device.online) && (
+                      {(here || active) && (
                         <span className="block text-xs text-muted">
-                          {[here && labels.here, active && labels.active, !device.online && labels.offline].filter(Boolean).join(' · ')}
+                          {[here && labels.here, active && labels.active].filter(Boolean).join(' · ')}
                         </span>
                       )}
                     </span>
                   </button>
-                  {canRemove && (
-                    <button type="button" className="rounded-lg border border-[var(--border)] px-2.5 py-2 text-xs text-muted enabled:hover:text-text disabled:opacity-50"
-                      aria-label={`${labels.remove} ${device.name}`}
-                      aria-busy={player.removingDeviceId === device.id}
-                      disabled={player.removingDeviceId !== null || player.connection !== 'online'}
-                      onClick={() => player.removeDevice(device.id)}>{labels.remove}</button>
-                  )}
                 </li>
               );
             })}

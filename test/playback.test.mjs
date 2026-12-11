@@ -16,7 +16,7 @@ const [bundle] = await build({
   },
 });
 const code = bundle.output.find((file) => file.type === 'chunk').code;
-const { AudioEngine, claimPlaybackIdentity, PlaybackSession, getTracksByIds } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+const { AudioEngine, createPlaybackIdentity, PlaybackSession, getTracksByIds } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
 
 function setGlobal(t, name, value) {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
@@ -27,65 +27,17 @@ function setGlobal(t, name, value) {
   });
 }
 
-function tabStorage(copy) {
-  const values = new Map(copy);
-  return { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), values };
-}
-
-class WebLocks {
-  held = new Set();
-
-  async request(key, options, work) {
-    assert.equal(options.ifAvailable, true);
-    if (this.held.has(key)) return work(null);
-    this.held.add(key);
-    try { return await work({ name: key }); }
-    finally { this.held.delete(key); }
-  }
-}
-
-const newSignal = () => new AbortController().signal;
-
-test('reload restores an account identity while a duplicate tab must take a new one', async (t) => {
-  const locks = new WebLocks();
-  const currentTab = tabStorage();
-  setGlobal(t, 'navigator', { locks });
-  setGlobal(t, 'sessionStorage', currentTab);
-  const first = await claimPlaybackIdentity(1, newSignal());
-  const otherAccount = await claimPlaybackIdentity(2, newSignal());
-  assert.notEqual(first.credentials.deviceId, otherAccount.credentials.deviceId);
-  otherAccount.release();
-
-  const duplicatedTab = tabStorage(currentTab.values);
-  Object.defineProperty(globalThis, 'sessionStorage', { value: duplicatedTab, configurable: true });
-  const duplicate = await claimPlaybackIdentity(1, newSignal());
-  assert.notEqual(first.credentials.deviceId, duplicate.credentials.deviceId);
-  assert.notEqual(first.credentials.deviceKey, duplicate.credentials.deviceKey);
-
-  first.release();
-  await setImmediate();
-  Object.defineProperty(globalThis, 'sessionStorage', { value: currentTab, configurable: true });
-  const reloaded = await claimPlaybackIdentity(1, newSignal());
-  assert.deepEqual(reloaded.credentials, first.credentials);
-  reloaded.release();
-  duplicate.release();
-});
-
-test('unavailable Web Locks or storage never results in reuse of a copied device', async (t) => {
-  const storage = tabStorage();
-  setGlobal(t, 'navigator', { locks: new WebLocks() });
-  setGlobal(t, 'sessionStorage', storage);
-  const original = await claimPlaybackIdentity(1, newSignal());
-  Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
-  const unlocked = await claimPlaybackIdentity(1, newSignal());
-  assert.notEqual(unlocked.credentials.deviceId, original.credentials.deviceId);
-  original.release();
-
-  Object.defineProperty(globalThis, 'navigator', { value: { locks: new WebLocks() }, configurable: true });
-  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get() { throw new Error('Disabled storage'); } });
-  const unsupported = await claimPlaybackIdentity(1, newSignal());
-  assert.match(unsupported.credentials.deviceKey, /^[0-9a-f]{64}$/);
-  unsupported.release();
+test('page identities are new even if the browser copies or blocks tab storage', (t) => {
+  const forbid = () => { throw new Error('device identity must not consult browser storage or locks'); };
+  Object.defineProperty(globalThis, 'sessionStorage', { get: forbid, configurable: true });
+  t.after(() => { delete globalThis.sessionStorage; });
+  setGlobal(t, 'navigator', { get locks() { return forbid(); } });
+  const first = createPlaybackIdentity();
+  const second = createPlaybackIdentity();
+  assert.notEqual(first.deviceId, second.deviceId);
+  assert.notEqual(first.deviceKey, second.deviceKey);
+  assert.match(first.deviceId, /^[0-9a-f-]{36}$/);
+  assert.match(first.deviceKey, /^[0-9a-f]{64}$/);
 });
 
 function browser(t) {
@@ -225,10 +177,12 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
   const devices = new Map();
   const streams = new Set();
   const commands = [];
+  const detaches = [];
+  const detachedIds = new Set();
   const handoffWaiters = new Set();
   const text = new TextEncoder();
   const session = {
-    version: 0, activeDeviceId: null, pendingDeviceId: null, trackId: null, duration: 120,
+    version: 0, activeDeviceId: null, pendingDeviceId: null, ownerEpoch: null, trackId: null, duration: 120,
     position: 0, positionAt: 0, timelineRevision: null,
     queue: [], queueIndex: -1, playing: false, shuffle: false, repeat: 'none',
   };
@@ -240,8 +194,10 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
   const status = () => {
     const serverTime = lastServerTime = Math.max(Date.now(), lastServerTime + 1);
     const snapshot = { ...session, leaseUntil: session.activeDeviceId && serverTime + 30_000 };
-    if (legacy) delete snapshot.timelineRevision;
-    else {
+    if (legacy) {
+      delete snapshot.timelineRevision;
+      delete snapshot.ownerEpoch;
+    } else {
       snapshot.anchorPosition = snapshot.position;
       snapshot.nextTrackId = snapshot.queue[(snapshot.queueIndex + 1) % snapshot.queue.length] ?? null;
       snapshot.previousTrackId = snapshot.queue[Math.max(0, snapshot.queueIndex - 1)] ?? null;
@@ -279,26 +235,51 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
       if (rejected) return rejected;
     }
     if (url.pathname === '/playback/devices') {
+      assert.equal(body.supportsOwnerEpoch, true);
+      if (detachedIds.has(body.deviceId)) return Response.json({}, { status: 410 });
       devices.set(body.deviceId, { id: body.deviceId, name: body.name, online: true, platform: body.platform });
+      emit();
+    } else if (url.pathname === '/playback/detach') {
+      assert.equal(parameters.keepalive, true, 'detach on close is best-effort keepalive');
+      if (legacy) return Response.json({}, { status: 404 });
+      detaches.push(body);
+      detachedIds.add(body.deviceId);
+      devices.delete(body.deviceId);
+      if (body.deviceId === session.activeDeviceId && body.ownerEpoch === session.ownerEpoch) {
+        assert.equal(audible.size, 0, 'old player stops before giving up its permit');
+        if (body.expectedVersion === session.version && body.position !== undefined) session.position = body.position;
+        session.activeDeviceId = null;
+        session.ownerEpoch = null;
+        session.playing = false;
+        session.version++;
+      }
       emit();
     } else if (url.pathname === '/playback/command') {
       const { command, deviceId } = body;
-      if (body.expectedVersion !== session.version) return Response.json({ snapshot: status() }, { status: 409 });
+      if (body.expectedVersion !== session.version || (!legacy && deviceId === session.activeDeviceId &&
+          body.ownerEpoch !== session.ownerEpoch)) return Response.json({ snapshot: status() }, { status: 409 });
       if (command.type === 'play') {
         if (session.trackId !== (command.trackId ?? session.trackId)) {
           session.position = 0;
           session.positionAt = Date.now();
           session.timelineRevision = crypto.randomUUID();
         }
-        session.activeDeviceId ??= deviceId;
+        if (session.activeDeviceId === null) {
+          session.activeDeviceId = deviceId;
+          session.ownerEpoch = crypto.randomUUID();
+        }
         session.trackId = command.trackId ?? session.trackId;
         session.queue = command.queue ?? session.queue;
         session.queueIndex = session.queue.indexOf(session.trackId);
         session.playing = true;
       } else if (command.type === 'transfer') {
         session.pendingDeviceId = command.targetDeviceId;
-      } else if (command.type === 'pause') {
+      } else if (command.type === 'pause' || command.type === 'release') {
         session.playing = false;
+        if (command.type === 'release') {
+          session.activeDeviceId = null;
+          session.ownerEpoch = null;
+        }
         session.position = command.position ?? session.position;
         session.positionAt = Date.now();
       } else if (command.type === 'seek') {
@@ -330,9 +311,11 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
       emit();
     } else if (url.pathname === '/playback/ack') {
       assert.equal(session.activeDeviceId, body.deviceId);
+      if (!legacy) assert.equal(body.ownerEpoch, session.ownerEpoch);
       assert.equal(audible.size, 0, 'old output paused before acknowledgement');
       session.activeDeviceId = session.pendingDeviceId;
       session.pendingDeviceId = null;
+      session.ownerEpoch = crypto.randomUUID();
       session.position = body.position ?? session.position;
       session.timelineRevision = crypto.randomUUID();
       session.version++;
@@ -353,7 +336,11 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
     return Response.json(snapshot);
   });
   return {
-    session, status, emit, commands,
+    session, status, emit, commands, detaches,
+    addOffline(id) {
+      devices.set(id, { id, name: 'Old tab', platform: 'browser', online: false });
+      emit();
+    },
     get activeStreams() { return streams.size; },
     get eventConnections() { return eventConnections; },
     closeEvents() {
@@ -366,6 +353,150 @@ function server(t, audible, delayRequest, delayResponse, legacy = false) {
     setReachable: (value) => { reachable = value; },
   };
 }
+
+function pageEvent(name, persisted) {
+  return Object.assign(new Event(name), { persisted });
+}
+
+test('closing a controller removes it without pausing or transferring the active output', async (t) => {
+  const { audible, makePlayer } = browser(t);
+  const api = server(t, audible);
+  const desktop = makePlayer('desktop');
+  const controller = makePlayer('phone');
+  await eventually(() => desktop.getView().devices.length === 2, 'connected two live pages');
+  api.addOffline('stale');
+  await setImmediate();
+  assert.deepEqual(desktop.getView().devices.map(item => item.id).sort(), ['desktop', 'phone']);
+  desktop.play(track);
+  await eventually(() => controller.getView().status === 'playing' && audible.size === 1, 'one current audio output');
+  const epoch = api.session.ownerEpoch;
+  const version = api.session.version;
+
+  controller.dispose();
+  await eventually(() => api.detaches.length === 1 && desktop.getView().devices.length === 1, 'controller left live roster');
+  assert.equal(api.detaches[0].deviceId, 'phone');
+  assert.equal(api.detaches[0].ownerEpoch, undefined);
+  assert.equal(api.session.ownerEpoch, epoch);
+  assert.equal(api.session.version, version);
+  assert.equal(api.session.activeDeviceId, 'desktop');
+  assert.equal(audible.size, 1);
+});
+
+test('a close before registration replies still prevents a late ghost connection', async (t) => {
+  const { host, audible, makePlayer } = browser(t);
+  let deliverRegistration;
+  const api = server(t, audible, (_path, _signal, body) => {
+    if (body.name) return new Promise(resolve => { deliverRegistration = resolve; });
+  });
+  makePlayer('closing');
+  await eventually(() => deliverRegistration, 'registration sent but not processed');
+  host.dispatchEvent(pageEvent('pagehide', false));
+  await eventually(() => api.detaches.length === 1, 'unload sent keepalive before it knew the session');
+  assert.equal(api.detaches[0].deviceId, 'closing');
+  deliverRegistration();
+  await setImmediate();
+  assert.deepEqual(api.status().devices, []);
+  assert.equal(audible.size, 0);
+});
+
+test('real page close stops first and a reloaded page has the saved queue and position without autoplay', async (t) => {
+  const { host, audible, makePlayer } = browser(t);
+  const api = server(t, audible);
+  const second = { ...track, id: 17, streamUrl: fixtureUrl + '/audio/17' };
+  const tracks = [track, second];
+  const desktop = makePlayer('before-reload', tracks);
+  await eventually(() => desktop.getView().devices.length === 1, 'connected');
+  desktop.play(track, tracks);
+  await eventually(() => audible.size === 1, 'playing');
+  const [audio] = audible;
+  audio.time = 37;
+  const epoch = api.session.ownerEpoch;
+  host.dispatchEvent(pageEvent('pagehide', false));
+  assert.equal(audible.size, 0);
+  await eventually(() => api.detaches.length === 1 && !api.session.playing, 'server paused on detach');
+  assert.equal(api.detaches[0].ownerEpoch, epoch);
+  assert.equal(api.detaches[0].position, 37);
+  assert.equal(api.session.activeDeviceId, null);
+
+  const reloaded = makePlayer('after-reload', tracks);
+  await eventually(() => reloaded.getView().currentTrack?.id === track.id && reloaded.getView().devices.length === 1, 'reloaded received session');
+  assert.deepEqual(reloaded.getView().queue.map(item => item.id), [track.id, second.id]);
+  assert.equal(reloaded.getView().status, 'paused');
+  assert.equal(reloaded.progress.get(), 37 / 120);
+  assert.equal(audible.size, 0);
+  reloaded.play(track);
+  await eventually(() => audible.size === 1 && api.session.activeDeviceId === 'after-reload', 'manual resume at saved position');
+  assert.notEqual(api.session.ownerEpoch, epoch);
+  assert.ok(Math.abs([...audible][0].currentTime - 37) < .1);
+});
+
+test('background and BFCache do not detach; a suspended output restores on pause', async (t) => {
+  const { host, document, audible, makePlayer } = browser(t);
+  let deliverPause;
+  const api = server(t, audible, (_path, signal, body) => {
+    if (body.command?.type === 'pause') return new Promise(resolve => {
+      deliverPause = resolve;
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+  });
+  const desktop = makePlayer('desktop');
+  await eventually(() => desktop.getView().devices.length === 1, 'connected');
+  desktop.play(track);
+  await eventually(() => audible.size === 1, 'playing');
+  const [audio] = audible;
+  audio.time = 26;
+  document.hidden = true;
+  document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(audible.size, 1, 'hiding a tab is not closing or freezing it');
+  assert.equal(api.detaches.length, 0);
+
+  host.dispatchEvent(pageEvent('pagehide', true));
+  assert.equal(audible.size, 0);
+  assert.equal(api.detaches.length, 0, 'cached page retains its connection id');
+  document.hidden = false;
+  host.dispatchEvent(pageEvent('pageshow', true));
+  await eventually(() => deliverPause && desktop.getView().mode === 'active', 'restored page confirms its old permit');
+  assert.equal(api.session.playing, true, 'pause is still in flight');
+  assert.equal(desktop.getView().status, 'paused');
+  assert.equal(audible.size, 0, 'lease confirmation alone cannot restart suspended output');
+  deliverPause();
+  await eventually(() => !api.session.playing && api.session.position === 26, 'restore stores the stopped position');
+  assert.deepEqual(desktop.getView().devices.map(item => item.id), ['desktop']);
+  desktop.play(track);
+  await eventually(() => api.session.playing && audible.size === 1, 'manual Play resumes');
+});
+
+test('an old heartbeat reply cannot authorize playback under a new owner epoch', async (t) => {
+  const { host, audible, makePlayer } = browser(t);
+  let staleEpoch, freshEpoch, releaseStale, releaseFresh;
+  const hold = (signal, assign) => new Promise(resolve => {
+    assign(resolve);
+    signal.addEventListener('abort', () => resolve(), { once: true });
+  });
+  const api = server(t, audible, (path, signal, body) => {
+    if (path !== '/playback/heartbeat') return;
+    if (freshEpoch && body.ownerEpoch === freshEpoch) return hold(signal, resolve => { releaseFresh = resolve; });
+    if (staleEpoch && body.ownerEpoch === staleEpoch) return hold(signal, resolve => { releaseStale = resolve; });
+  });
+  const desktop = makePlayer('desktop');
+  await eventually(() => desktop.getView().devices.length === 1, 'connected');
+  desktop.play(track);
+  await eventually(() => audible.size === 1, 'playing');
+  staleEpoch = api.session.ownerEpoch;
+  host.dispatchEvent(new Event('online'));
+  await eventually(() => releaseStale, 'heartbeat sent with original epoch');
+  // Simulate A -> B -> A while the original request is delayed before it reached the DB.
+  freshEpoch = api.session.ownerEpoch = crypto.randomUUID();
+  api.session.version += 4;
+  api.session.timelineRevision = crypto.randomUUID();
+  api.emit();
+  await eventually(() => audible.size === 0, 'new snapshot invalidates local permission');
+  releaseStale();
+  await eventually(() => releaseFresh, 'fresh heartbeat echoes the new epoch');
+  assert.equal(audible.size, 0, 'response to an old epoch cannot confirm the new lease');
+  releaseFresh();
+  await eventually(() => audible.size === 1 && desktop.getView().mode === 'active', 'fresh confirmation allows audio');
+});
 
 test('current-track lookup does not wait behind the queue or a superseded selection', async (t) => {
   const { audible, makePlayer } = browser(t);
